@@ -173,7 +173,7 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS pending_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, test_title TEXT, report TEXT)")
         # ستون‌های ویزارد کارنامه: نوع آزمون، نمره کل، نظر استاد، تمرین‌ها و متن نهایی (برای متن سفارشی)
-        for col in ("test_type TEXT", "total_score REAL", "teacher_comment TEXT", "exercises_json TEXT", "final_text TEXT", "accuracy REAL", "computed_total REAL", "total_note TEXT"):
+        for col in ("test_type TEXT", "total_score REAL", "teacher_comment TEXT", "exercises_json TEXT", "final_text TEXT", "accuracy REAL", "computed_total REAL", "total_note TEXT", "sub_id INTEGER"):
             try:
                 c.execute(f"ALTER TABLE pending_reports ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -604,6 +604,127 @@ def timer_text(sec):
     return f"⏱ {sec} ثانیه {timer_emoji(sec)}"
 
 
+# ---------- خواندن طول فایل صوتی از خود فایل (برای تایمر پاسخ و تقسیم نمره) ----------
+# تلگرام برای MP3 که به‌عنوان ویس فرستاده می‌شود معمولاً طول را گزارش نمی‌کند؛ پس خودمان از روی فایل می‌خوانیم.
+_MP3_BITRATES = {
+    (1, 1): [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    (1, 2): [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    (1, 3): [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    (2, 1): [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    (2, 2): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    (2, 3): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+}
+_MP3_RATES = {1: [44100, 48000, 32000], 2: [22050, 24000, 16000], 25: [11025, 12000, 8000]}
+
+
+def mp3_duration(data):
+    n = len(data)
+    pos = 0
+    if data[:3] == b"ID3" and n > 10:
+        pos = 10 + ((data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9])
+    i = pos
+    while i + 4 <= n:
+        if data[i] == 0xFF and (data[i + 1] & 0xE0) == 0xE0:
+            vb, lb = (data[i + 1] >> 3) & 3, (data[i + 1] >> 1) & 3
+            bi, si = data[i + 2] >> 4, (data[i + 2] >> 2) & 3
+            if vb != 1 and lb != 0 and bi not in (0, 15) and si != 3:
+                break
+        i += 1
+    else:
+        return None
+    ver = {3: 1, 2: 2, 0: 25}[vb]
+    layer = {3: 1, 2: 2, 1: 3}[lb]
+    vg = 1 if ver == 1 else 2
+    bitrate = _MP3_BITRATES[(vg, layer)][bi] * 1000
+    rate = _MP3_RATES[ver][si]
+    spf = 384 if layer == 1 else (1152 if (layer == 2 or ver == 1) else 576)
+    mono = (data[i + 3] >> 6) == 3
+    side = {(1, False): 32, (1, True): 17, (2, False): 17, (2, True): 9}[(vg, mono)]
+    x = i + 4 + side
+    if data[x:x + 4] in (b"Xing", b"Info"):
+        flags = int.from_bytes(data[x + 4:x + 8], "big")
+        if flags & 1:
+            frames = int.from_bytes(data[x + 8:x + 12], "big")
+            if frames:
+                return frames * spf / rate
+    if data[i + 36:i + 40] == b"VBRI":
+        frames = int.from_bytes(data[i + 36 + 14:i + 36 + 18], "big")
+        if frames:
+            return frames * spf / rate
+    end = n - 128 if data[-128:-125] == b"TAG" else n
+    return (end - i) * 8 / bitrate if bitrate else None
+
+
+def ogg_duration(data):
+    if data[:4] != b"OggS":
+        return None
+    head = data[:400]
+    rate, pre = 48000, 0
+    j = head.find(b"OpusHead")
+    if j >= 0:
+        pre = int.from_bytes(data[j + 10:j + 12], "little")
+    else:
+        k = head.find(b"\x01vorbis")
+        if k < 0:
+            return None
+        rate = int.from_bytes(data[k + 12:k + 16], "little")
+    last = data.rfind(b"OggS")
+    if last < 0 or last + 14 > len(data) or not rate:
+        return None
+    gran = int.from_bytes(data[last + 6:last + 14], "little", signed=True)
+    return max(0.0, (gran - pre) / rate) if gran > 0 else None
+
+
+def wav_duration(data):
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+    pos, byte_rate = 12, 0
+    while pos + 8 <= len(data):
+        cid, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], "little")
+        if cid == b"fmt " and pos + 20 <= len(data):
+            byte_rate = int.from_bytes(data[pos + 16:pos + 20], "little")
+        elif cid == b"data":
+            size = min(size, len(data) - pos - 8)
+            return size / byte_rate if byte_rate else None
+        pos += 8 + size + (size & 1)
+    return None
+
+
+def audio_duration_seconds(data):
+    """طول فایل صوتی (ثانیه) از روی خود فایل: MP3 / OGG(Opus,Vorbis) / WAV. اگر نشناخت None."""
+    try:
+        for fn in (ogg_duration, wav_duration, mp3_duration):
+            d = fn(data)
+            if d and d > 0:
+                return d
+    except Exception as err:
+        logging.warning(f"audio duration parse failed: {err}")
+    return None
+
+
+async def get_segment_duration(seg_id, file_id, known=0):
+    """طول صدای سگمنت (ثانیه): اول از تلگرام، بعد از دیتابیس، و اگر نبود از خود فایل خوانده و ذخیره می‌شود."""
+    if known:
+        return int(known)
+    with db() as conn:
+        row = conn.execute("SELECT duration FROM segments WHERE id = ?", (seg_id,)).fetchone()
+    if row and row[0]:
+        return int(row[0])
+    try:
+        data = await download_bytes(file_id)
+        dur = await asyncio.to_thread(audio_duration_seconds, data)
+    except Exception as err:
+        logging.warning(f"segment duration probe failed: {err}")
+        return 0
+    if not dur:
+        return 0
+    d = max(1, int(round(dur)))
+    with db() as conn:
+        conn.execute("UPDATE segments SET duration = ? WHERE id = ?", (d, seg_id))
+        conn.commit()
+    return d
+
+
 async def _run_timer(chat_id, target: Message, delay, entry):
     msg = None
     try:
@@ -747,6 +868,34 @@ async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json
                 continue
             raise
     raise last_err
+
+
+def explain_gemini_error(err):
+    """(توضیح فارسی کوتاه، متن خام کوتاه) برای خطاهای Gemini، تا علت واقعی روشن باشد."""
+    raw = str(err).strip().replace("\n", " ")
+    low = raw.lower()
+    if isinstance(err, asyncio.TimeoutError) or "timeout" in low or "deadline" in low:
+        hint = "مدل در زمان مقرر جواب نداد (timeout)"
+    elif ("api key" in low and ("not valid" in low or "invalid" in low or "expired" in low)) or "api_key_invalid" in low:
+        hint = "کلید API نامعتبر، منقضی یا غیرفعال است"
+    elif "permission_denied" in low or "403" in low:
+        hint = "کلید به این مدل دسترسی ندارد (یا Generative Language API برای پروژه‌ی کلید فعال نیست)"
+    elif "location" in low and "not supported" in low:
+        hint = "گوگل از منطقه‌ی سرور شما پشتیبانی نمی‌کند"
+    elif "resource_exhausted" in low or "429" in low or "quota" in low:
+        if "limit: 0" in low:
+            hint = "سهمیه‌ی رایگان این مدل برای کلید شما صفر است (پلن/Billing لازم دارد یا مدل دیگری انتخاب کنید)"
+        else:
+            hint = "سقف درخواست رایگان (دقیقه‌ای یا روزانه) پر شده؛ بعداً دوباره تلاش کنید"
+    elif "not_found" in low or "404" in low or "no longer available" in low or "not found" in low:
+        hint = "این مدل برای کلید شما در دسترس نیست (یا دیگر وجود ندارد)"
+    elif "unavailable" in low or "503" in low or "overloaded" in low:
+        hint = "سرورهای گوگل شلوغ‌اند؛ چند دقیقه بعد دوباره تلاش کنید"
+    elif "invalid_argument" in low or "400" in low:
+        hint = "مدل این درخواست را قبول نکرد (فرمت یا تنظیمات نامعتبر)"
+    else:
+        hint = "خطای نامشخص"
+    return hint, raw[:250]
 
 
 async def list_gemini_models():
@@ -1155,7 +1304,7 @@ def build_user_report(test_title, test_type, items, results):
                  + acc_line("🔀", "تحریف", tot["at"]["distortion"]))
 
     # جمع همین سه سطر (حذف + اضافه + تحریف) داخل پرانتز کنار نمره‌ی دقت، مثلاً «91 / 100 (−8.8)»
-    acc_sum = round(tot["at"]["omission"] + tot["at"]["insertion"] + tot["at"]["distortion"], 1)
+    acc_sum = tot["ded_pct"]   # = 100 − درصد دقت = جمع دقیق سه سطر
     acc_sum_txt = f" (−{fmt_num(acc_sum)})" if acc_sum > 0 else ""
 
     def ded_txt(key):
@@ -1196,34 +1345,112 @@ def quality_deduction(q):
     return q["deduction"] if q.get("deduction") is not None else round(10 - q["score"], 2)
 
 
+def split_tenths(total, weights):
+    """total را (با دقت 0.1) به نسبت وزن‌ها بین کلیدها پخش می‌کند، طوری که جمع دقیقاً برابر total بماند."""
+    keys = list(weights)
+    units = int(round(total * 10))
+    s = sum(weights.values())
+    if units <= 0 or s <= 0:
+        return {k: 0.0 for k in keys}
+    raw = {k: units * weights[k] / s for k in keys}
+    base = {k: int(raw[k]) for k in keys}
+    rem = units - sum(base.values())
+    for k in sorted(keys, key=lambda k: raw[k] - base[k], reverse=True)[:rem]:
+        base[k] += 1
+    return {k: base[k] / 10 for k in keys}
+
+
 def compute_totals(test_type, rs):
     """
-    نمره‌ی دقت (از 45) ← درصد (÷45×100، گرد به پایین) ← نمره‌ی کل = دقت − (میانگین کسر زبان + ارائه + تلفظ).
-    میانگین کسر هر معیار = میانگین کسرهای همه‌ی سگمنت‌ها (هر کسر از 10 است).
+    تنها منبع محاسبه‌ی نمره‌ها (هم کارنامه‌ی پیشنهادی و هم «جزئیات کارنامه» از همین‌جا می‌آیند):
+    1) نمره‌ی دقت از 45 = جمع نمره‌ی سگمنت‌ها (هر سگمنت: سهمش منهای کسرها، حداقل صفر).
+    2) درصد دقت = (دقت ÷ 45 × 100) گرد به پایین.
+    3) سه سطر حذف / اضافه / تحریف (واژگانی/دستوری داخل تحریف): جمع کسرهای واقعی هر نوع، به مقیاس 100،
+       طوری که «درصد دقت + جمع سه سطر = 100» دقیقاً برقرار باشد.
+       (اگر کسرهای یک سگمنت از سهمش بیشتر شد، فقط همان سهم کم می‌شود و کسرها به نسبت کوچک می‌شوند.)
+    4) نمره‌ی کل = دقت (از 45) − (میانگین کسر زبان + ارائه + تلفظ).
     """
     pool = ACCURACY_MAX.get(test_type, 45)
     n = len(rs) or 1
-    acc = round(sum(r["accuracy"] for r in rs), 2)
-    pct = int(acc / pool * 100 + 1e-9) if pool else 0   # درصد دقت همیشه «به پایین» گرد می‌شود (مثلاً 77.7 ← 77)
+    seg_total = sum(r["seg_max"] for r in rs)
+    scale = pool / seg_total if seg_total > pool + 0.5 else 1.0   # نتایج قدیمی (سقف 100) به مقیاس 45 تبدیل می‌شوند
+    acc = round(sum(r["accuracy"] for r in rs) * scale, 2)
+
+    groups = {"omission": ("omission",), "insertion": ("insertion",), "distortion": ("distortion", "lexical_grammar")}
+    pts = {g: 0.0 for g in groups}
+    applied_total = 0.0
+    for r in rs:
+        raw = {g: sum(e["deduction"] for e in r["errors"] if e["type"] in types) for g, types in groups.items()}
+        raw_sum = sum(raw.values())
+        applied = max(0.0, r["seg_max"] - r["accuracy"])     # کسری که واقعاً از این سگمنت کم شده
+        f = applied / raw_sum if raw_sum > 0 else 0.0
+        for g in groups:
+            pts[g] += raw[g] * f * scale
+        applied_total += applied * scale
+    ded_points = round(applied_total, 2)
+
+    exact = acc / pool * 100 if pool else 0.0
+    pct = int(exact + 1e-9)                                   # گرد به پایین (مثلاً 77.7 ← 77)
+    complete = abs(seg_total * scale - pool) < 0.1            # همه‌ی سگمنت‌ها تصحیح شده‌اند؟
+    ded_pct = float(100 - pct) if complete else (round(ded_points / pool * 100, 1) if pool else 0.0)
+    at = split_tenths(ded_pct, pts)
+
     qd = {k: round(sum(quality_deduction(r[k]) for r in rs) / n, 2) for k in ("language", "delivery", "pronunciation")}
-    qs = {k: round(sum(quality_deduction(r[k]) for r in rs), 2) for k in ("language", "delivery", "pronunciation")}   # جمع کسرها (برای نمایش در کارنامه)
+    qs = {k: round(sum(quality_deduction(r[k]) for r in rs), 2) for k in ("language", "delivery", "pronunciation")}
     qtot = round(sum(qd.values()), 2)
-
-    def type_loss(types):
-        """جمع کسر خطاهای یک نوع، تبدیل‌شده به مقیاس /100 (همان مقیاسی که عدد دقت با آن نمایش داده می‌شود)."""
-        pts = sum(e["deduction"] for r in rs for e in r["errors"] if e["type"] in types)
-        return round(pts * 100 / pool, 1) if pool else 0.0
-
-    # سه سطر دقت: حذف، اضافه، تحریف. خطاهای واژگانی/دستوری داخل «تحریف» حساب می‌شوند.
-    at = {
-        "omission": type_loss(("omission",)),
-        "insertion": type_loss(("insertion",)),
-        "distortion": type_loss(("distortion", "lexical_grammar")),
-    }
     overall = round(max(0.0, acc - qtot), 1)
     note = (f"دقت {fmt_num(acc)} − کسر زبان {fmt_num(qd['language'])} − کسر ارائه {fmt_num(qd['delivery'])} "
             f"− کسر تلفظ {fmt_num(qd['pronunciation'])} = {fmt_num(overall)}")
-    return {"pool": pool, "acc": acc, "pct": pct, "at": at, "qd": qd, "qs": qs, "qtot": qtot, "overall": overall, "note": note}
+    return {"pool": pool, "acc": acc, "pct": pct, "ded_points": ded_points, "ded_pct": ded_pct, "at": at,
+            "qd": qd, "qs": qs, "qtot": qtot, "overall": overall, "note": note}
+
+
+# ---------- کارنامه‌ی پیشنهادی: ساخت متن و همگام‌سازی با نتایج ذخیره‌شده ----------
+def build_suggestion_text(label, user_id, report, tot, test_type):
+    return (
+        f"🤖 کارنامه پیشنهادی هوش مصنوعی\n👤 {label} (id: {user_id})\n\n{report}\n\n"
+        f"🏅 نمره‌ی کل محاسبه‌شده: {fmt_num(tot['overall'])}/{overall_max(test_type)} {overall_badge(tot['overall'], test_type)}\n"
+        f"🧮 {tot['note']}\n\n"
+        "ℹ️ با دکمه‌ی اول، این نمره را تایید می‌کنید (یا دستی وارد می‌کنید)، بعد نظر استاد (و برای تعیین سطح، تمرین‌ها) "
+        "و در آخر پیش‌نمایش نهایی را می‌بینید."
+    )
+
+
+def refresh_pending_for_sub(sid):
+    """
+    متن کارنامه و نمره‌ی محاسبه‌شده را دوباره از روی «نتایج ذخیره‌شده‌ی سگمنت‌ها» می‌سازد (همان منبعی که جزئیات کارنامه دارد).
+    این‌طوری کارنامه‌ی پیشنهادی هیچ‌وقت با جزئیات کارنامه فرق نمی‌کند، حتی اگر با نسخه‌ی قدیمی‌تر کد ساخته شده باشد.
+    """
+    sub, items = load_submission(sid)
+    if not sub or not items:
+        return None
+    results = load_seg_results(sid)
+    if not all(it[0] in results for it in items):
+        return None
+    _, user_id, label, test_title, test_type = sub
+    report = build_user_report(test_title, test_type, items, results)
+    tot = compute_totals(test_type, [results[it[0]] for it in items])
+    with db() as conn:
+        row = conn.execute("SELECT id FROM pending_reports WHERE sub_id = ? ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+        if not row:
+            return None
+        conn.execute("UPDATE pending_reports SET report = ?, accuracy = ?, computed_total = ?, total_note = ? WHERE id = ?",
+                     (report, tot["acc"], tot["overall"], tot["note"], row[0]))
+        conn.commit()
+    return {"pid": row[0], "text": build_suggestion_text(label, user_id, report, tot, test_type), "tot": tot}
+
+
+async def sync_suggestion_message(message: Message, sid):
+    """اگر عددهای پیام «کارنامه پیشنهادی» قدیمی بود، همان پیام با عددهای درست ویرایش می‌شود."""
+    fresh = refresh_pending_for_sub(sid)
+    if not fresh:
+        return None
+    if message.text and message.text.startswith("🤖 کارنامه پیشنهادی") and message.text != fresh["text"]:
+        try:
+            await message.edit_text(fresh["text"], reply_markup=message.reply_markup)
+        except Exception as err:
+            logging.info(f"suggestion message not updated: {err}")
+    return fresh
 
 
 def build_details_text(sub, items, results):
@@ -1234,7 +1461,7 @@ def build_details_text(sub, items, results):
 
     if rs:
         tot = compute_totals(test_type, rs)
-        acc_ded = round(sum(r["deduction"] for r in rs), 2)
+        acc_ded = tot["ded_points"]
         lines = ["\n📊 خلاصه‌ی کل",
                  f"🎯 دقت: −{fmt_num(acc_ded)}  ←  {fmt_num(tot['acc'])} / {tot['pool']}  =  {fmt_num(tot['pct'])} / 100"]
         for key, title in (("language", "🗣 زبان"), ("delivery", "🎤 ارائه"), ("pronunciation", "🔊 تلفظ")):
@@ -1253,9 +1480,12 @@ def build_details_text(sub, items, results):
             continue
 
         seg_lines = []
-        if r["deduction"] > 0:
-            seg_lines.append(f"🎯 دقت: −{fmt_num(r['deduction'])} از {fmt_num(r['seg_max'])}  ←  {fmt_num(r['accuracy'])} / {fmt_num(r['seg_max'])}")
+        applied = round(r["seg_max"] - r["accuracy"], 2)
+        if applied > 0:
+            seg_lines.append(f"🎯 دقت: −{fmt_num(applied)} از {fmt_num(r['seg_max'])}  ←  {fmt_num(r['accuracy'])} / {fmt_num(r['seg_max'])}")
             seg_lines.append(f"      ↳ کسر شده به خاطر {error_summary(r['errors'])}")
+            if r["deduction"] > applied + 0.01:
+                seg_lines.append("      ↳ جمع کسرها از سهم این سگمنت بیشتر بود؛ حداکثر خود سهم کم شد.")
         else:
             seg_lines.append(f"🎯 دقت: بدون کسر ✅  ({fmt_num(r['accuracy'])} / {fmt_num(r['seg_max'])})")
         for key, title in (("language", "🗣 زبان"), ("delivery", "🎤 ارائه"), ("pronunciation", "🔊 تلفظ")):
@@ -1363,7 +1593,7 @@ async def run_ai_grading(sid, admin_chat_id):
             [InlineKeyboardButton(text="🎧 بررسی دستی", callback_data=f"sub_manual_{sid}")],
         ])
         await refresh(
-            note=(f"⛔ تصحیح در سگمنت {idx}، مرحله‌ی «{STEP_LABELS[step]}» متوقف شد:\n{str(err)[:400]}\n\n"
+            note=(f"⛔ تصحیح در سگمنت {idx}، مرحله‌ی «{STEP_LABELS[step]}» متوقف شد:\n{explain_gemini_error(err)[0]}\n({str(err)[:300]})\n\n"
                   "سگمنت‌های قبلی ذخیره شده‌اند و «ادامه» از همین‌جا شروع می‌کند.\n"
                   "اگر خطا درباره‌ی مدل است، از پنل ادمین > «تغییر مدل Gemini» مدل را عوض کنید."),
             kb=kb,
@@ -1417,9 +1647,9 @@ async def run_ai_grading(sid, admin_chat_id):
     with db() as conn:
         cur = conn.cursor()
         cur.execute(
-            "INSERT INTO pending_reports (user_id, username, test_title, report, test_type, accuracy, computed_total, total_note) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (user_id, label, test_title, report, test_type, tot["acc"], tot["overall"], tot["note"]),
+            "INSERT INTO pending_reports (user_id, username, test_title, report, test_type, accuracy, computed_total, total_note, sub_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, label, test_title, report, test_type, tot["acc"], tot["overall"], tot["note"], sid),
         )
         pid = cur.lastrowid
         conn.commit()
@@ -1432,15 +1662,7 @@ async def run_ai_grading(sid, admin_chat_id):
         [InlineKeyboardButton(text="♻️ تصحیح مجدد از اول", callback_data=f"sub_regrade_{sid}")],
         [InlineKeyboardButton(text="❌ رد کردن", callback_data=f"reject_{user_id}")],
     ])
-    await send_long(
-        admin_chat_id,
-        f"🤖 کارنامه پیشنهادی هوش مصنوعی\n👤 {label} (id: {user_id})\n\n{report}\n\n"
-        f"🏅 نمره‌ی کل محاسبه‌شده: {fmt_num(tot['overall'])}/{overall_max(test_type)} {overall_badge(tot['overall'], test_type)}\n"
-        f"🧮 {tot['note']}\n\n"
-        "ℹ️ با دکمه‌ی اول، این نمره را تایید می‌کنید (یا دستی وارد می‌کنید)، بعد نظر استاد (و برای تعیین سطح، تمرین‌ها) "
-        "و در آخر پیش‌نمایش نهایی را می‌بینید.",
-        reply_markup=kb,
-    )
+    await send_long(admin_chat_id, build_suggestion_text(label, user_id, report, tot, test_type), reply_markup=kb)
 
     # ویس‌های کاربر زیر کارنامه
     for it in items:
@@ -1625,6 +1847,18 @@ async def admin_retake_no(callback: CallbackQuery):
     await callback.answer()
 
 
+MOCK_RULES_TEXT = (
+    "📋 توضیحات و روش برگزاری آزمون\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "🎧 آزمون از چند سگمنت تشکیل شده است. هر سگمنت یک صدای گوینده دارد که باید به آن گوش دهید.\n\n"
+    "⏱ بعد از تمام شدن صدای گوینده، یک تایمر شروع به شمردن ثانیه‌ها می‌کند.\n\n"
+    "🎙 شما باید ظرف ۴ تا ۵ ثانیه بعد از شنیدن صدا، ضبط ویس پاسخ خود را شروع کنید و ترجمه‌ی خود را به‌صورت ویس بفرستید.\n\n"
+    "⚠️ اگر شروع پاسخ‌گویی از ۵ ثانیه بیشتر طول بکشد، این تأخیر به‌عنوان خطا حساب می‌شود.\n\n"
+    "✅ بعد از ارسال هر پاسخ، ربات می‌پرسد برای سگمنت بعدی آماده‌اید یا نه.\n"
+    "━━━━━━━━━━━━━━━━━━"
+)
+
+
 @dp.callback_query(F.data.startswith("start_test_"))
 async def user_start_test(callback: CallbackQuery, state: FSMContext):
     test_id = int(callback.data.split("_")[2])
@@ -1686,8 +1920,20 @@ async def user_start_test(callback: CallbackQuery, state: FSMContext):
 
     nav_enter(callback.message.chat.id, "exam", "آزمون")
     await refresh_reply_kb(callback.message.chat.id)
-    if intro_file_id:
-        # ماک کامل: اول ویس اینتروداکشن (فقط پخش، بدون پاسخ)، بعد سگمنت اول
+    if test_type == "mock":
+        # ماک کامل: توضیحات آزمون فقط همین یک بار + ویس اینتروداکشن (اگر هست) + یک دکمه؛ بعد مستقیم سگمنت اول
+        await state.set_state(UserTestStates.waiting_for_intro)
+        await callback.message.answer(MOCK_RULES_TEXT)
+        if intro_file_id:
+            await callback.message.answer("🎬 اینتروداکشن آزمون را گوش دهید (نیازی به پاسخ دادن نیست):")
+            await send_audio_any(callback.message, intro_file_id)
+        await callback.message.answer(
+            "وقتی توضیحات را متوجه شدید و آماده بودید، دکمه‌ی زیر را بزنید 👇",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ متوجه شدم، شروع آزمون", callback_data="intro_continue")]
+            ]),
+        )
+    elif intro_file_id:
         await state.set_state(UserTestStates.waiting_for_intro)
         await callback.message.answer("🎬 اینتروداکشن آزمون\n\nلطفاً توضیحات زیر را گوش دهید. نیازی به پاسخ دادن نیست 🙂")
         await send_audio_any(callback.message, intro_file_id)
@@ -1709,7 +1955,23 @@ async def intro_continue(callback: CallbackQuery, state: FSMContext):
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    await show_segment_tip(callback.message, state)
+    data = await state.get_data()
+    if data.get("test_type") == "mock":
+        await play_current_segment(callback.message, state)   # ماک کامل: بدون راهنمای سگمنت، مستقیم شمارش معکوس و صدا
+    else:
+        await show_segment_tip(callback.message, state)
+
+
+async def show_ready_for_next(message: Message, state: FSMContext, done_n):
+    """ماک کامل: بعد از ثبت پاسخ فقط یک پیام کوتاه «آماده‌ی سگمنت بعدی هستید؟» (بدون هیچ توضیح دیگری)."""
+    await state.set_state(UserTestStates.waiting_for_tip_ack)
+    msg = await message.answer(
+        f"✅ پاسخ سگمنت {done_n} ثبت شد.\n\nآماده‌ی رفتن به سگمنت بعدی هستید؟",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ بله، آماده‌ام", callback_data="ack_tip_and_play")]
+        ]),
+    )
+    await state.update_data(last_tip_msg_id=msg.message_id)
 
 
 async def show_segment_tip(message: Message, state: FSMContext):
@@ -1732,54 +1994,61 @@ async def show_segment_tip(message: Message, state: FSMContext):
 
 @dp.callback_query(UserTestStates.waiting_for_tip_ack, F.data == "ack_tip_and_play")
 async def ack_tip_and_play(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(UserTestStates.taking_test)
     data = await state.get_data()
-    segments = data.get("segments")
-    curr_idx = data.get("current_index")
-    seg = segments[curr_idx]
-
     tip_msg_id = data.get("last_tip_msg_id")
     if tip_msg_id:
         try:
             await bot.delete_message(chat_id=callback.message.chat.id, message_id=tip_msg_id)
         except Exception:
             pass
-
     await callback.answer()  # زودتر جواب بده تا دکمه در حال بارگذاری نماند
+    await play_current_segment(callback.message, state)
+
+
+async def play_current_segment(message: Message, state: FSMContext):
+    """شمارش معکوس (فقط قبل از سگمنت اول) ← پیام راهنما ← صدای سگمنت ← تایمر پاسخ‌دهی بعد از تمام شدن صدا."""
+    await state.set_state(UserTestStates.taking_test)
+    data = await state.get_data()
+    segments = data.get("segments")
+    curr_idx = data.get("current_index")
+    seg = segments[curr_idx]
+
     if curr_idx == 0:
-        await play_countdown(callback.message)  # افکت «حاضری؟ آماده‌ای؟ حرکت!» فقط قبل از اولین سگمنت
+        await play_countdown(message)  # افکت «حاضری؟ آماده‌ای؟ حرکت!» فقط قبل از اولین سگمنت
 
     lang_dir = "انگلیسی به فارسی 🇬🇧 ➡️ 🇮🇷" if seg[2] == "en" else "فارسی به انگلیسی 🇮🇷 ➡️ 🇬🇧"
 
-    info_msg = await callback.message.answer(
+    info_msg = await message.answer(
         f"🎧 سگمنت {curr_idx + 1} ({lang_dir})\n\nبه فایل صوتی زیر گوش دهید و ترجمه خود را به صورت ویس ارسال کنید:"
     )
 
     try:
-        audio_msg = await callback.message.answer_voice(voice=seg[1])
+        audio_msg = await message.answer_voice(voice=seg[1])
     except Exception:
         try:
-            audio_msg = await callback.message.answer_audio(audio=seg[1])
+            audio_msg = await message.answer_audio(audio=seg[1])
         except Exception:
-            audio_msg = await callback.message.answer_document(document=seg[1])
+            audio_msg = await message.answer_document(document=seg[1])
 
     await state.update_data(last_info_msg_id=info_msg.message_id, last_audio_msg_id=audio_msg.message_id)
 
-    # طول صدا را از پیام ارسال‌شده می‌خوانیم و بعد از همان‌قدر ثانیه تایمر پاسخ‌دهی شروع می‌شود
-    duration = 0
+    # طول صدا: اول از پیام ارسال‌شده، بعد از دیتابیس، و اگر تلگرام نداد (مثل MP3) از خود فایل خوانده می‌شود.
+    # تایمر دقیقاً بعد از همین‌قدر ثانیه شروع می‌شود.
+    known = 0
     for attr in ("voice", "audio"):
         obj = getattr(audio_msg, attr, None)
         if obj is not None and getattr(obj, "duration", None):
-            duration = int(obj.duration)
+            known = int(obj.duration)
             break
-    if duration:   # طول صدا را برای تقسیم نمره بین سگمنت‌ها ذخیره می‌کنیم (اگر قبلاً ثبت نشده بود)
+    duration = await get_segment_duration(seg[0], seg[1], known)
+    if known:   # طول را برای تقسیم نمره بین سگمنت‌ها هم ذخیره می‌کنیم (اگر قبلاً ثبت نشده بود)
         try:
             with db() as conn:
-                conn.execute("UPDATE segments SET duration = ? WHERE id = ? AND (duration IS NULL OR duration = 0)", (duration, seg[0]))
+                conn.execute("UPDATE segments SET duration = ? WHERE id = ? AND (duration IS NULL OR duration = 0)", (known, seg[0]))
                 conn.commit()
         except Exception as err:
             logging.warning(f"save segment duration failed: {err}")
-    start_timer(callback.message.chat.id, callback.message, duration)
+    start_timer(message.chat.id, message, duration)
 
 
 @dp.message(UserTestStates.taking_test, F.voice)
@@ -1799,13 +2068,16 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
 
     user_voices.append({"segment_index": curr_idx + 1, "voice_file_id": message.voice.file_id})
 
-    await message.answer(f"✅ جواب سگمنت {curr_idx + 1} با موفقیت ارسال شد.")
-
     next_idx = curr_idx + 1
     if next_idx < len(segments):
         await state.update_data(current_index=next_idx, user_voices=user_voices)
-        await show_segment_tip(message, state)
+        if data.get("test_type") == "mock":
+            await show_ready_for_next(message, state, curr_idx + 1)   # ماک کامل: فقط یک پیام «آماده‌ای؟»
+        else:
+            await message.answer(f"✅ جواب سگمنت {curr_idx + 1} با موفقیت ارسال شد.")
+            await show_segment_tip(message, state)
         return
+    await message.answer(f"✅ جواب سگمنت {curr_idx + 1} با موفقیت ارسال شد.")
 
     # ---- آخرین سگمنت: پایان آزمون ----
     test_id = data.get("test_id")
@@ -1932,6 +2204,7 @@ async def admin_sub_details(callback: CallbackQuery):
         await callback.answer("جزئیاتی برای این آزمون ذخیره نشده است.", show_alert=True)
         return
     await callback.answer()
+    await sync_suggestion_message(callback.message, sid)   # کارنامه‌ی پیشنهادی هم با همین نتایج به‌روز می‌شود
     await send_long(callback.from_user.id, build_details_text(sub, items, results))
 
 
@@ -1988,7 +2261,7 @@ EXERCISES = [
     ("numbers", "🔢", "تمرین اعداد (Numbers)"),
 ]
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-PENDING_COLS = "id, user_id, username, test_title, report, test_type, total_score, teacher_comment, exercises_json, final_text, accuracy, computed_total, total_note"
+PENDING_COLS = "id, user_id, username, test_title, report, test_type, total_score, teacher_comment, exercises_json, final_text, accuracy, computed_total, total_note, sub_id"
 
 
 def parse_total_score(text, test_type="mock"):
@@ -2036,7 +2309,7 @@ def get_pending(pid):
 
 
 def update_pending(pid, **fields):
-    allowed = {"total_score", "teacher_comment", "exercises_json", "final_text"}
+    allowed = {"total_score", "teacher_comment", "exercises_json", "final_text", "report", "accuracy", "computed_total", "total_note"}
     cols = [k for k in fields if k in allowed]
     if not cols:
         return
@@ -2094,6 +2367,9 @@ async def admin_approve_report(callback: CallbackQuery, state: FSMContext):
     if not p:
         await callback.answer("این کارنامه پیدا نشد (قبلاً ارسال شده؟)", show_alert=True)
         return
+    if p.get("sub_id"):
+        await sync_suggestion_message(callback.message, p["sub_id"])
+        p = get_pending(pid) or p
     chat_id = callback.message.chat.id
     nav_enter(chat_id, "admin_total", "تکمیل کارنامه")
     ttype = p.get("test_type") or "mock"
@@ -2645,7 +2921,7 @@ async def get_selectable_models():
         return FALLBACK_MODELS, str(e)[:150]
 
 
-async def render_model_screen(message: Message, edit=True, notice=None):
+async def render_model_screen(message: Message, edit=True, notice=None, extra_rows=None):
     """صفحه‌ی انتخاب مدل: هر مدل یک دکمه؛ مدل فعال با ✅ مشخص است."""
     chat_id = message.chat.id
     models, err = await get_selectable_models()
@@ -2654,6 +2930,8 @@ async def render_model_screen(message: Message, edit=True, notice=None):
     for name in models[:12]:
         mark = "✅ " if name == current else ""
         rows.append([InlineKeyboardButton(text=f"{mark}{name}", callback_data=f"setmodel_{name}")])
+    rows.extend(extra_rows or [])
+    rows.append([InlineKeyboardButton(text="🧪 تست همه‌ی مدل‌ها (ببین کدام کار می‌کند)", callback_data="models_test_all")])
     rows.append([InlineKeyboardButton(text=f"↩️ مدل پیش‌فرض ({DEFAULT_GEMINI_MODEL})", callback_data="setmodel_default")])
 
     text = (f"{notice}\n\n" if notice else "") + (
@@ -2699,13 +2977,76 @@ async def pick_model(callback: CallbackQuery):
     try:
         await gemini_call("Connection test: reply with the single word OK.", model=name, attempts=1)
     except Exception as e:
-        await render_model_screen(callback.message, edit=True, notice=f"❌ مدل {name} کار نکرد و ذخیره نشد:\n{str(e)[:400]}")
+        hint, raw = explain_gemini_error(e)
+        await render_model_screen(
+            callback.message, edit=True,
+            notice=f"❌ مدل {name} کار نکرد و ذخیره نشد.\n🔎 علت: {hint}\n({raw[:200]})",
+            extra_rows=[[InlineKeyboardButton(text=f"⚠️ فعال‌سازی {name} بدون تست", callback_data=f"usemodel_{name}")]],
+        )
         return
 
     set_setting("gemini_model", name)
     await render_model_screen(
         callback.message, edit=True,
         notice=f"✅ مدل تست شد و ذخیره شد: {name}\nاز این به بعد تصحیح‌ها با این مدل انجام می‌شود.",
+    )
+
+
+@dp.callback_query(F.data.startswith("usemodel_"))
+async def use_model(callback: CallbackQuery):
+    """فعال‌سازی مستقیم مدل (بعد از تست موفق، یا به‌صورت دستی بدون تست)."""
+    if not await require_admin(callback):
+        return
+    name = callback.data[len("usemodel_"):]
+    set_setting("gemini_model", name)
+    await callback.answer("✅ فعال شد")
+    await render_model_screen(callback.message, edit=True, notice=f"✅ مدل فعال شد: {name}")
+
+
+@dp.callback_query(F.data == "models_list")
+async def models_list(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    await callback.answer()
+    await render_model_screen(callback.message, edit=True)
+
+
+@dp.callback_query(F.data == "models_test_all")
+async def models_test_all(callback: CallbackQuery):
+    """همه‌ی مدل‌های لیست را یکی‌یکی تست می‌کند و علت خطای هر کدام را نشان می‌دهد."""
+    if not await require_admin(callback):
+        return
+    await callback.answer("⏳ تست مدل‌ها شروع شد...")
+    chat_id = callback.message.chat.id
+    models, _err = await get_selectable_models()
+    names = models[:12]
+    lines, ok, fails = [], [], []
+    for name in names:
+        await show_screen(callback.message, "🧪 در حال تست مدل‌ها...\n\n" + "\n".join(lines + [f"⏳ {name}"]), with_nav(chat_id), edit=True)
+        try:
+            await asyncio.wait_for(gemini_call("Reply with the single word OK.", model=name, attempts=1), timeout=45)
+            ok.append(name)
+            lines.append(f"✅ {name}")
+        except Exception as e:
+            hint, _raw = explain_gemini_error(e)
+            fails.append(hint)
+            lines.append(f"❌ {name} — {hint}")
+        await asyncio.sleep(0.3)
+
+    summary = ""
+    if not ok and fails:
+        if len(set(fails)) == 1:
+            summary = (f"\n\n⚠️ هیچ مدلی کار نکرد و همه یک علت دادند: «{fails[0]}».\n"
+                       "یعنی مشکل از خود کلید/سهمیه/حساب گوگل است، نه از یک مدل خاص.")
+        else:
+            summary = "\n\n⚠️ هیچ مدلی کار نکرد (علت‌ها متفاوت است؛ بالا را ببینید)."
+    rows = [[InlineKeyboardButton(text=f"✅ استفاده از {n}", callback_data=f"usemodel_{n}")] for n in ok[:6]]
+    rows.append([InlineKeyboardButton(text="🔄 تست دوباره", callback_data="models_test_all")])
+    rows.append([InlineKeyboardButton(text="📋 لیست مدل‌ها", callback_data="models_list")])
+    await show_screen(
+        callback.message,
+        "🧪 نتیجه‌ی تست مدل‌ها\n\n" + "\n".join(lines) + summary + "\n\nℹ️ هر تست یک درخواست کوچک است و از سهمیه‌ی روزانه‌ی کلیدتان کم می‌شود.",
+        with_nav(chat_id, rows), edit=True,
     )
 
 
@@ -2984,13 +3325,15 @@ async def upload_segment_audio(chat_id, sg):
     """صدا را برای گرفتن file_id یک بار به چت ادمین می‌فرستد (به‌عنوان ویس؛ اگر نشد به‌عنوان آهنگ)."""
     caption = f"📦 سگمنت {sg['idx']}"
     name = sg["audio_name"] or f"segment_{sg['idx']}.mp3"
+    local = await asyncio.to_thread(audio_duration_seconds, sg["audio_bytes"])
+    dur_i = max(1, int(round(local))) if local else None
     try:
-        msg = await bot.send_voice(chat_id, voice=BufferedInputFile(sg["audio_bytes"], filename=name), caption=caption, disable_notification=True)
+        msg = await bot.send_voice(chat_id, voice=BufferedInputFile(sg["audio_bytes"], filename=name), caption=caption, duration=dur_i, disable_notification=True)
         obj = msg.voice
     except Exception:
-        msg = await bot.send_audio(chat_id, audio=BufferedInputFile(sg["audio_bytes"], filename=name), caption=caption, disable_notification=True)
+        msg = await bot.send_audio(chat_id, audio=BufferedInputFile(sg["audio_bytes"], filename=name), caption=caption, duration=dur_i, disable_notification=True)
         obj = msg.audio
-    sg["duration"] = getattr(obj, "duration", None)
+    sg["duration"] = dur_i or getattr(obj, "duration", None)
     return obj.file_id, (getattr(obj, "mime_type", None) or "audio/mpeg")
 
 
