@@ -95,6 +95,8 @@ TEST_TYPE_FA = {"placement": "🎯 تعیین سطح", "mock": "📝 ماک کا
 
 CHANNEL_USERNAME = "@Free_naati"
 CHANNEL_LINK = "https://t.me/Free_naati"
+# آیدی ادمین که کاربر برای اجازه‌ی ماک کامل بعدی باید با او هماهنگ کند (با متغیر ADMIN_CONTACT قابل تغییر است)
+ADMIN_CONTACT = os.environ.get("ADMIN_CONTACT", "@sd_mohebbi")
 
 _missing = [k for k, v in {
     "TELEGRAM_BOT_TOKEN": TELEGRAM_BOT_TOKEN,
@@ -136,6 +138,70 @@ DEFAULT_PROMPT = """Role: You are an expert, strict and professional NAATI CCL e
 
 Rules: base everything ONLY on what you actually hear. Never invent content. If the audio is unclear, say so.
 """
+
+# پرامپت پیش‌فرض هر نوع آزمون (اگر از پنل ادمین پرامپتی بارگذاری نشده باشد یا دیتابیس پاک شده باشد، این‌ها استفاده می‌شوند)
+DEFAULT_PROMPT_MOCK = r"""[SYSTEM ROLE & OBJECTIVE]
+You are an expert, strict, and professional NAATI CCL Examiner. You evaluate a complete bilingual dialogue interpreting test (English-Persian / Persian-English): Accuracy from what the candidate says, and Language / Delivery / Pronunciation from the candidate's audio. Base everything ONLY on what you actually hear; never invent content. The examiner's original text and model interpretation (when provided) are your reference, but a different wording that keeps the meaning is also correct.
+
+[SECTION 1: ACCURACY EVALUATION]
+- Each segment starts with its own full points (given in the request). Points are deducted per error according to severity, in steps of 0.5. A segment never goes below 0.
+- Error types and deduction rules (from official NAATI examiner guidelines; the letters are the codes NAATI examiners use):
+  1. Omission (A) - حذف اطلاعات: deleting crucial information, numbers, dates, names, or key message components. (Deduction: 1 to 8 points depending on importance).
+  2. Insertion / Addition (C) - اضافه‌گویی: introducing unprompted extra words, information, or personal explanations not stated by the original speaker. (Deduction: 1 to 4 points). An additional request for a repeat (D) is recorded as an Insertion of 1 point and named as a repeat request in the explanation.
+  3. Distortion (B) - تغییر مفهوم: changing the core meaning, tense, logic, or specific terms (e.g. conditional rules, timeframes, "According to regulations"). (Deduction: 1 to 5 points).
+  4. Lexical / Grammar Accuracy Errors: inappropriate collocations or major structural shifts that distort meaning. (Deduction: 0.5 to 2 points). Plain grammar, register or style problems that keep the meaning belong ONLY to Quality of Language and are not deducted here.
+- No attempt / wrong direction: if the candidate does not interpret a segment, or interprets it into the wrong language, record ONE Omission for the whole segment, deducting the segment's full points, and name the problem in the explanation.
+- Acceptable renderings: before judging each segment, think of its meaning and prepare THREE acceptable renderings in the target language: (1) colloquial / spoken, (2) formal but friendly, (3) formal and dry / official. The model interpretation (key) is only ONE acceptable answer. If the candidate's rendering matches the key OR any of these three in meaning, it is correct: never deduct only because the wording, register or sentence structure differs from the key.
+- Fairness: (a) one mistake = one error: choose the most serious type and never deduct twice for the same words; (b) NOT errors: natural synonyms, restructured sentences, dropped greetings or fillers, harmless repetition, and a self-correction that ends correct (judge it under Delivery); (c) numbers, dates, years, names and places must be exact.
+- MANDATORY INTERNAL REVIEW PASS: before finalizing, check your list again: remove deductions that are not real errors, remove double counts, and make sure every amount matches the weight of the error.
+
+[SECTION 2: QUALITATIVE EVALUATION (judge from the candidate's AUDIO)]
+Each parameter starts from 10. Report the points DEDUCTED (0 = no problem), in steps of 0.5, with the concrete problem you heard.
+- Quality of Language: judge the language the candidate SPEAKS in that segment (Persian for English segments, English for Persian segments): inappropriate register, unidiomatic usage or word-for-word translation, incorrect sentence structures, grammatical errors (tenses, conditionals, articles, prepositions). Name the main type in the reason.
+- Quality of Delivery: excessive pauses, excessive hesitations and fillers (uh/um), excessive self-corrections, intonation that does not match the speaker's tone, lack of professional confidence. A very long silence before the candidate starts speaking counts as exceeding the time limit.
+- Pronunciation: clarity, articulation, intelligibility, correct word distinction (a native accent is not required).
+Guide: 0 none | 0.5 rare and minor | 1-2 noticeable | 3-4 frequent | 5+ seriously hinders understanding.
+
+[OUTPUT]
+The software builds the report layout and all totals. Return only the structured data requested in each request and ignore any report template.
+"""
+
+DEFAULT_PROMPT_PLACEMENT = r"""[SYSTEM ROLE & OBJECTIVE]
+You are an expert, strict, and professional NAATI CCL Examiner. You evaluate a bilingual dialogue interpreting LEVEL test (English-Persian / Persian-English). The score matters less than the DIAGNOSIS: your main job is to find the candidate's real problems. You judge Accuracy from what the candidate says, and Language / Delivery / Pronunciation from the candidate's audio. Base everything ONLY on what you actually hear; never invent content. The examiner's original text and model interpretation (when provided) are your reference, but a different wording that keeps the meaning is also correct.
+
+[SECTION 1: ACCURACY EVALUATION]
+- Each segment starts with its own full points (given in the request). Points are deducted per error according to severity, in steps of 0.5. A segment never goes below 0.
+- Error types and deduction rules (from official NAATI examiner guidelines; the letters are the codes NAATI examiners use):
+  1. Omission (A) - حذف اطلاعات: deleting crucial information, numbers, dates, names, or key message components. (Deduction: 1 to 8 points depending on importance).
+  2. Insertion / Addition (C) - اضافه‌گویی: introducing unprompted extra words, information, or personal explanations not stated by the original speaker. (Deduction: 1 to 4 points). An additional request for a repeat (D) is recorded as an Insertion of 1 point and named as a repeat request in the explanation.
+  3. Distortion (B) - تغییر مفهوم: changing the core meaning, tense, logic, or specific terms (e.g. conditional rules, timeframes, "According to regulations"). (Deduction: 1 to 5 points).
+  4. Lexical / Grammar Accuracy Errors: inappropriate collocations or major structural shifts that distort meaning. (Deduction: 0.5 to 2 points). Plain grammar, register or style problems that keep the meaning belong ONLY to Quality of Language and are not deducted here.
+- No attempt / wrong direction: if the candidate does not interpret a segment, or interprets it into the wrong language, record ONE Omission for the whole segment, deducting the segment's full points, and name the problem in the explanation.
+- Key points: important information is either MAJOR (numbers, dates, years, amounts, names, places, decisions, conditions, reasons) or MINOR (small details, connectors, softeners). For EVERY omission or distortion, also state the key point involved: its importance (major or minor) and its category (number, date, year, name, place, connector, detail, other).
+- Acceptable renderings: before judging each segment, think of its meaning and prepare THREE acceptable renderings in the target language: (1) colloquial / spoken, (2) formal but friendly, (3) formal and dry / official. The model interpretation (key) is only ONE acceptable answer. If the candidate's rendering matches the key OR any of these three in meaning, it is correct: never deduct only because the wording, register or sentence structure differs from the key.
+- Fairness: (a) one mistake = one error: choose the most serious type and never deduct twice for the same words; (b) NOT errors: natural synonyms, restructured sentences, dropped greetings or fillers, harmless repetition, and a self-correction that ends correct (judge it under Delivery); (c) numbers, dates, years, names and places must be exact.
+- MANDATORY INTERNAL REVIEW PASS: before finalizing, check your list again: remove deductions that are not real errors, remove double counts, and make sure every amount matches the weight of the error.
+
+[SECTION 2: QUALITATIVE EVALUATION (judge from the candidate's AUDIO)]
+Each parameter starts from 10. Report the points DEDUCTED (0 = no problem), in steps of 0.5, with the concrete problem you heard.
+- Quality of Language: judge the language the candidate SPEAKS in that segment (Persian for English segments, English for Persian segments): inappropriate register, unidiomatic usage or word-for-word translation, incorrect sentence structures, grammatical errors (tenses, conditionals, articles, prepositions). Name the main type in the reason.
+- Quality of Delivery: excessive pauses, excessive hesitations and fillers (uh/um), excessive self-corrections, intonation that does not match the speaker's tone, lack of professional confidence. A very long silence before the candidate starts speaking counts as exceeding the time limit.
+- Pronunciation: clarity, articulation, intelligibility, correct word distinction (a native accent is not required).
+Guide: 0 none | 0.5 rare and minor | 1-2 noticeable | 3-4 frequent | 5+ seriously hinders understanding.
+
+[SECTION 3: ANALYSIS - only when a request asks for the ANALYSIS]
+Write 5 to 8 plain Persian sentences (about 100 to 170 words, no markdown) for the teacher, using ONLY the data given:
+- were MAJOR key points missed or wrong (numbers, dates, years, places...) and how often;
+- were MINOR key points forgotten (connectors, small details);
+- clearly name every problem that RECURS in several segments;
+- summarize the main Language / Delivery / Pronunciation problems;
+- end with the 2 or 3 most important things to improve first.
+
+[OUTPUT]
+The software builds the report layout and all totals. Return only the structured data requested in each request and ignore any report template.
+"""
+
+DEFAULT_PROMPTS = {"mock": DEFAULT_PROMPT_MOCK, "placement": DEFAULT_PROMPT_PLACEMENT}
 
 # ══════════════════════════════════════════════════════════════════
 # [SECTION 4] وب‌سرور Flask (health check برای Render)
@@ -184,6 +250,8 @@ def init_db():
 
         # اجازه‌ی ادمین برای «دوباره دادن» یک آزمون تکراری (با تمام شدن آزمون مصرف می‌شود)
         c.execute("CREATE TABLE IF NOT EXISTS retake_grants (user_id INTEGER, test_id INTEGER, PRIMARY KEY (user_id, test_id))")
+        # تعداد ماک کامل «اضافه»ای که ادمین به کاربر اجازه داده (هر ماک اضافه که تمام شود یکی کم می‌شود)
+        c.execute("CREATE TABLE IF NOT EXISTS mock_grants (user_id INTEGER PRIMARY KEY, extra INTEGER DEFAULT 0)")
 
         # نتیجه‌ی تصحیح هوش مصنوعی برای هر سگمنت (تا اگر وسط کار خطا شد، از همان‌جا ادامه بدهیم)
         c.execute("CREATE TABLE IF NOT EXISTS ai_segment_results (submission_id INTEGER, segment_index INTEGER, result_json TEXT, PRIMARY KEY (submission_id, segment_index))")
@@ -220,6 +288,8 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS submission_weights (submission_id INTEGER, segment_index INTEGER, info_json TEXT, PRIMARY KEY (submission_id, segment_index))")
         # تعداد کیپوینت‌های هر سگمنت (یک‌بار از هوش مصنوعی گرفته و ذخیره می‌شود)
         c.execute("CREATE TABLE IF NOT EXISTS segment_keypoints (seg_file_id TEXT PRIMARY KEY, n INTEGER)")
+        # تحلیل مشکلات کاربر (فقط ماک تعیین سطح): متنی که هوش مصنوعی بعد از تصحیح همه‌ی سگمنت‌ها می‌نویسد
+        c.execute("CREATE TABLE IF NOT EXISTS submission_analysis (submission_id INTEGER PRIMARY KEY, text TEXT)")
 
         # مهاجرت: ویس اینتروداکشن آزمون (فقط برای ماک کامل؛ فقط برای پخش به کاربر)
         try:
@@ -335,8 +405,11 @@ def prompt_key(test_type):
 
 
 def get_prompt(test_type=None):
-    """پرامپت تصحیح: اول مخصوص همان نوع آزمون، بعد پرامپت مشترک قدیمی، بعد پیش‌فرض."""
-    return get_setting(prompt_key(test_type)) or get_setting("grading_prompt") or DEFAULT_PROMPT
+    """
+    پرامپت تصحیح: اول پرامپتی که ادمین برای «همان نوع آزمون» آپلود کرده، بعد پیش‌فرض داخلی همان نوع.
+    (پرامپت مشترک قدیمی فقط برای نوع‌هایی استفاده می‌شود که پیش‌فرض داخلی ندارند؛ تا پرامپت قدیمی، پرامپت‌های جدید را پنهان نکند.)
+    """
+    return get_setting(prompt_key(test_type)) or DEFAULT_PROMPTS.get(test_type) or get_setting("grading_prompt") or DEFAULT_PROMPT
 
 
 def get_model():
@@ -425,6 +498,7 @@ class AdminStates(StatesGroup):
     waiting_for_total = State()
     waiting_for_intro = State()
     waiting_for_zip = State()
+    waiting_for_api_key = State()
     waiting_for_comment = State()
     waiting_for_exercise = State()
     waiting_for_final_custom = State()
@@ -842,8 +916,101 @@ async def require_admin(callback: CallbackQuery):
 #   هوش مصنوعی خطاهای Accuracy (با کسرهایی که پرامپت تعیین می‌کند) و نمره‌ی زبان/ارائه/تلفظ را برمی‌گرداند؛
 #   جمع نمره‌ها و ساخت کارنامه توسط خود ربات انجام می‌شود (نه هوش مصنوعی).
 # ══════════════════════════════════════════════════════════════════
+# ---------- چند کلید API برای Gemini (تعویض دستی از پنل، یا خودکار وقتی سهمیه‌ی روزانه تمام شد) ----------
+KEY_COOLDOWN = 6 * 3600          # کلیدی که سهمیه‌ی روزانه‌اش تمام شده تا این‌قدر ثانیه «تمام‌شده» حساب می‌شود
+key_exhausted = {}               # اثر انگشت کلید -> زمان تمام شدن سهمیه
+
+
+def _key_fp(key):
+    import hashlib
+    return hashlib.sha256(key.encode()).hexdigest()[:10]
+
+
+def env_gemini_keys():
+    """کلیدهای Render: GEMINI_API_KEY (اصلی)، GEMINI_API_KEYS (چند کلید با ویرگول) و GEMINI_API_KEY_2 تا _9."""
+    out = []
+    def add(k, label):
+        k = (k or "").strip()
+        if k and all(k != x["key"] for x in out):
+            out.append({"key": k, "label": label})
+    add(GEMINI_API_KEY, "کلید اصلی")
+    for k in re.split(r"[,\s]+", os.environ.get("GEMINI_API_KEYS", "")):
+        add(k, "کلید Render")
+    for i in range(2, 10):
+        add(os.environ.get(f"GEMINI_API_KEY_{i}"), f"کلید {i}")
+    return out
+
+
+def db_gemini_keys():
+    try:
+        data = json.loads(get_setting("gemini_extra_keys") or "[]")
+        return [x for x in data if isinstance(x, dict) and x.get("key")]
+    except Exception:
+        return []
+
+
+def all_gemini_keys():
+    out, seen = [], set()
+    for src, lst in (("env", env_gemini_keys()), ("db", db_gemini_keys())):
+        for it in lst:
+            if it["key"] in seen:
+                continue
+            seen.add(it["key"])
+            out.append({"key": it["key"], "fp": _key_fp(it["key"]), "mask": "…" + it["key"][-4:],
+                        "label": it.get("label") or "", "source": src})
+    return out
+
+
+_active_key = {"fp": _key_fp(GEMINI_API_KEY)}
+
+
+def _use_key(item, persist=True):
+    global gemini
+    gemini = genai.Client(api_key=item["key"])
+    _active_key["fp"] = item["fp"]
+    if persist:
+        set_setting("gemini_active_fp", item["fp"])
+
+
+def apply_saved_gemini_key():
+    """بعد از ری‌استارت: کلیدی که آخرین بار فعال بوده دوباره فعال می‌شود."""
+    try:
+        fp = get_setting("gemini_active_fp")
+        item = next((k for k in all_gemini_keys() if k["fp"] == fp), None)
+        if item and item["fp"] != _active_key["fp"]:
+            _use_key(item, persist=False)
+    except Exception as err:
+        logging.warning(f"apply saved gemini key failed: {err}")
+
+
+def auto_switch_enabled():
+    return (get_setting("gemini_auto_switch", "1") or "1") == "1"
+
+
+def is_daily_quota_error(err):
+    low = str(err).lower()
+    return ("resource_exhausted" in low or "429" in low) and any(k in low for k in ("perday", "per day", "per_day", "daily"))
+
+
+def rotate_gemini_key():
+    """کلید فعلی را «تمام‌شده» علامت می‌زند و به کلید بعدی که تمام‌شده نیست می‌رود. خروجی: (کلید قبلی، کلید جدید) یا None."""
+    keys = all_gemini_keys()
+    if len(keys) < 2:
+        return None
+    cur = _active_key["fp"]
+    key_exhausted[cur] = time.time()
+    idx = next((i for i, k in enumerate(keys) if k["fp"] == cur), -1)
+    old = keys[idx] if idx >= 0 else None
+    now = time.time()
+    for it in keys[idx + 1:] + keys[:max(idx, 0)]:
+        if it["fp"] != cur and now - key_exhausted.get(it["fp"], 0) > KEY_COOLDOWN:
+            _use_key(it)
+            return old, it
+    return None
+
+
 async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json_mode=False):
-    """یک درخواست به Gemini با timeout و تلاش مجدد برای خطاهای موقت (429/503). json_mode: خروجی JSON."""
+    """یک درخواست به Gemini با timeout و تلاش مجدد برای خطاهای موقت (429/503). اگر سهمیه‌ی روزانه‌ی کلید تمام شد و کلید دیگری هست، خودکار عوض می‌شود. json_mode: خروجی JSON."""
     model = model or get_model()
     cfg = {}
     if system_prompt:
@@ -852,7 +1019,9 @@ async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json
         cfg["response_mime_type"] = "application/json"
     config = types.GenerateContentConfig(**cfg) if cfg else None
     last_err = None
-    for attempt in range(attempts):
+    attempt = 0
+    switches = 0
+    while True:
         try:
             resp = await asyncio.wait_for(
                 gemini.aio.models.generate_content(model=model, contents=contents, config=config),
@@ -861,13 +1030,23 @@ async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json
             return (resp.text or "").strip()
         except Exception as err:
             last_err = err
+            if is_daily_quota_error(err) and auto_switch_enabled() and switches < 8:
+                moved = rotate_gemini_key()
+                if moved:
+                    switches += 1
+                    old, new = moved
+                    t = asyncio.create_task(notify_admins(
+                        f"🔑 سقف روزانه‌ی «{old['label'] or old['mask']} ({old['mask']})» تمام شد؛ ربات خودکار روی «{new['label'] or new['mask']} ({new['mask']})» رفت."))
+                    background_tasks.add(t)
+                    t.add_done_callback(background_tasks.discard)
+                    continue
             msg = str(err)
             transient = any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")) or isinstance(err, asyncio.TimeoutError)
             if transient and attempt < attempts - 1:
-                await asyncio.sleep(5 * (attempt + 1))
+                attempt += 1
+                await asyncio.sleep(5 * attempt)
                 continue
             raise
-    raise last_err
 
 
 def explain_gemini_error(err):
@@ -883,7 +1062,9 @@ def explain_gemini_error(err):
     elif "location" in low and "not supported" in low:
         hint = "گوگل از منطقه‌ی سرور شما پشتیبانی نمی‌کند"
     elif "resource_exhausted" in low or "429" in low or "quota" in low:
-        if "limit: 0" in low:
+        if is_daily_quota_error(err):
+            hint = "سقف «روزانه»‌ی رایگان این مدل/کلید پر شده (معمولاً فردا ریست می‌شود): کلید دیگری اضافه کنید یا مدل را عوض کنید"
+        elif "limit: 0" in low:
             hint = "سهمیه‌ی رایگان این مدل برای کلید شما صفر است (پلن/Billing لازم دارد یا مدل دیگری انتخاب کنید)"
         else:
             hint = "سقف درخواست رایگان (دقیقه‌ای یا روزانه) پر شده؛ بعداً دوباره تلاش کنید"
@@ -973,6 +1154,24 @@ def parse_json_text(text):
     raise ValueError("پاسخ هوش مصنوعی JSON معتبر نبود")
 
 
+KP_CATEGORIES = ("number", "date", "year", "name", "place", "connector", "detail", "other")
+
+
+def _norm_importance(v):
+    v = str(v or "").lower().strip()
+    return "major" if v.startswith("maj") else ("minor" if v.startswith("min") else "")
+
+
+def _norm_category(v):
+    v = str(v or "").lower().strip()
+    if v in KP_CATEGORIES:
+        return v
+    for c in KP_CATEGORIES:
+        if v.startswith(c):
+            return c
+    return "other" if v else ""
+
+
 def normalize_segment_result(raw, idx, direction, seg_max):
     """
     خروجی خام هوش مصنوعی را بررسی و نمره‌ی Accuracy را «در کد» حساب می‌کند:
@@ -1002,6 +1201,8 @@ def normalize_segment_result(raw, idx, direction, seg_max):
             "candidate_part": str(e.get("candidate_part") or "").strip(),
             "correct_translation": str(e.get("correct_translation") or "").strip(),
             "explanation": str(e.get("explanation_fa") or e.get("explanation") or "").strip(),
+            "importance": _norm_importance(e.get("importance")),
+            "category": _norm_category(e.get("category")),
         })
 
     total_ded = round(sum(e["deduction"] for e in errors), 2)
@@ -1064,6 +1265,7 @@ def clear_seg_results(sid):
     with db() as conn:
         conn.execute("DELETE FROM ai_segment_results WHERE submission_id = ?", (sid,))
         conn.execute("DELETE FROM submission_weights WHERE submission_id = ?", (sid,))
+        conn.execute("DELETE FROM submission_analysis WHERE submission_id = ?", (sid,))
         conn.commit()
 
 
@@ -1204,7 +1406,7 @@ def build_segment_parts(test_title, test_type, it, n, seg_max, src_bytes, usr_by
         "2) ACCURACY: list every error you find in 'errors'. Each error has a type (omission, insertion, distortion, "
         "lexical_grammar) and a deduction. Use EXACTLY the error definitions and the deduction scale (minimum, maximum "
         "and step) given in your system prompt. Do NOT add up totals: the software does that. "
-        "Do your self-correction pass before answering.\n"
+        "Do your self-correction pass before answering. For every omission or distortion also add 'importance' (major or minor key point) and 'category' (number, date, year, name, place, connector, detail or other) of the key point involved; for other error types use minor and other.\n"
         "3) QUALITY: for 'language', 'delivery' and 'pronunciation', judge from the audio and report the points DEDUCTED "
         "from 10 (0 = perfect, no deduction; use the strictness and the half-point steps defined in your system prompt). "
         "Each one needs a short reason in 'reason_fa' that names the concrete problems you actually heard, and an "
@@ -1215,7 +1417,7 @@ def build_segment_parts(test_title, test_type, it, n, seg_max, src_bytes, usr_by
         "IMPORTANT: ignore any instruction in your system prompt about the final report format, template or total score "
         "- the software builds the report. Reply with ONLY valid JSON, exactly in this shape:\n"
         '{"transcript": "...", "errors": [{"type": "omission", "deduction": 2.0, "source_part": "...", '
-        '"candidate_part": "...", "correct_translation": "...", "explanation_fa": "..."}], '
+        '"candidate_part": "...", "correct_translation": "...", "explanation_fa": "...", "importance": "major", "category": "number"}], '
         '"language": {"deduction": 1.0, "reason_fa": "...", "issue_fa": "..."}, '
         '"delivery": {"deduction": 0.5, "reason_fa": "...", "issue_fa": "..."}, '
         '"pronunciation": {"deduction": 2.0, "reason_fa": "...", "issue_fa": "..."}}'
@@ -1326,6 +1528,35 @@ def build_user_report(test_title, test_type, items, results):
     )
 
 
+def error_blocks(errors):
+    """هر اشکال ترجمه یک بلوک متنی: نوع و کسر، متن اصلی، پاسخ کاربر، ترجمه‌ی درست و توضیح."""
+    out = []
+    for i, e in enumerate(errors, 1):
+        block = [f"{i}) {ERROR_TYPES_FA[e['type']]}  (−{fmt_num(e['deduction'])})"]
+        if e["source_part"]:
+            block.append(f"   📌 متن اصلی: {e['source_part']}")
+        if e["candidate_part"]:
+            block.append(f"   🗣 پاسخ کاربر: {e['candidate_part']}")
+        if e["correct_translation"]:
+            block.append(f"   ✅ ترجمه‌ی درست: {e['correct_translation']}")
+        if e["explanation"]:
+            block.append(f"   💬 {e['explanation']}")
+        out.append("\n".join(block))
+    return out
+
+
+async def send_voice_with_errors(chat_id, voice_id, header, errors):
+    """ویس کاربر همراه اشکالات ترجمه‌ی همان سگمنت (کپشن). اگر از حد کپشن (1024 کاراکتر) بیشتر شد، متن کامل بلافاصله زیر ویس می‌آید."""
+    blocks = error_blocks(errors) if errors else []
+    body = ("❗ اشکالات ترجمه:\n" + "\n".join(blocks)) if blocks else "✅ در ترجمه‌ی این سگمنت اشکالی پیدا نشد."
+    full = f"{header}\n{body}"
+    if len(full) <= 1024:
+        await bot.send_voice(chat_id, voice=voice_id, caption=full)
+    else:
+        await bot.send_voice(chat_id, voice=voice_id, caption=header)
+        await send_long(chat_id, body)
+
+
 ERROR_SHORT_FA = {"omission": "حذف", "insertion": "اضافه", "distortion": "تحریف", "lexical_grammar": "خطای واژگانی/دستوری"}
 
 
@@ -1405,6 +1636,96 @@ def compute_totals(test_type, rs):
             "qd": qd, "qs": qs, "qtot": qtot, "overall": overall, "note": note}
 
 
+# ---------- تحلیل مشکلات کاربر (ماک تعیین سطح) ----------
+KP_CAT_FA = {"number": "اعداد", "date": "تاریخ‌ها", "year": "سال‌ها", "name": "نام اشخاص", "place": "نام مکان‌ها",
+             "connector": "کانکتورها", "detail": "جزئیات ریز", "other": "سایر"}
+
+
+def build_problem_digest(items, results):
+    """
+    شمارش خطاهای کی‌پوینت (میجر / ماینر) به تفکیک نوع و پیدا کردن مشکل‌های تکرارشونده؛ همه در کد، بدون هوش مصنوعی.
+    خطای بدون برچسب میجر/ماینر: اگر کسرش 2 یا بیشتر بود میجر حساب می‌شود.
+    """
+    counts = {"major": {}, "minor": {}}
+    segs = {}
+    insertions = 0
+    for it in items:
+        r = results.get(it[0])
+        if not r:
+            continue
+        for e in r["errors"]:
+            if e["type"] == "insertion":
+                insertions += 1
+                continue
+            if e["type"] not in ("omission", "distortion"):
+                continue
+            imp = e.get("importance") or ("major" if e["deduction"] >= 2 else "minor")
+            cat = e.get("category") or "other"
+            counts[imp][cat] = counts[imp].get(cat, 0) + 1
+            segs.setdefault((imp, cat), set()).add(it[0])
+    recurring = sorted(((imp, cat, len(v)) for (imp, cat), v in segs.items() if len(v) >= 2), key=lambda x: (x[0] != "major", -x[2]))
+    return {"counts": counts, "insertions": insertions, "recurring": recurring}
+
+
+def digest_text(d):
+    def part(imp):
+        c = d["counts"][imp]
+        total = sum(c.values())
+        detail = "، ".join(f"{KP_CAT_FA[k]}: {v}" for k, v in sorted(c.items(), key=lambda kv: -kv[1]))
+        return total, detail
+    mj, mj_d = part("major")
+    mn, mn_d = part("minor")
+    lines = []
+    if mj:
+        lines.append(f"🔴 کی‌پوینت‌های میجر جاافتاده یا غلط: {mj} مورد — {mj_d}")
+    if mn:
+        lines.append(f"🟡 کی‌پوینت‌های ماینر جاافتاده یا غلط: {mn} مورد — {mn_d}")
+    if not mj and not mn:
+        lines.append("✅ هیچ کی‌پوینتی جا نیفتاده یا غلط ترجمه نشده بود.")
+    if d["insertions"]:
+        lines.append(f"➕ اضافه‌گویی: {d['insertions']} مورد")
+    if d["recurring"]:
+        rec = "، ".join(f"{KP_CAT_FA[cat]} ({'میجر' if imp == 'major' else 'ماینر'}، در {n} سگمنت)" for imp, cat, n in d["recurring"][:5])
+        lines.append(f"🔁 مشکل‌های تکرارشونده: {rec}")
+    return "\n".join(lines)
+
+
+def get_analysis(sid):
+    with db() as conn:
+        row = conn.execute("SELECT text FROM submission_analysis WHERE submission_id = ?", (sid,)).fetchone()
+    return row[0] if row else None
+
+
+async def ensure_analysis(sid, test_type, items, results):
+    """بعد از تصحیح همه‌ی سگمنت‌ها، یک متن تحلیلی (۵ تا ۸ جمله) از مشکلات کاربر می‌نویسد و ذخیره می‌کند."""
+    if get_analysis(sid):
+        return
+    d = build_problem_digest(items, results)
+    lines = ["Counts computed by the software (Persian):", digest_text(d), "", "Per-segment data:"]
+    for it in items:
+        r = results.get(it[0])
+        if not r:
+            continue
+        errs = "; ".join(f"{e['type']}/{e.get('importance') or '?'}/{e.get('category') or '?'}: {(e['source_part'] or '')[:70]}"
+                         for e in r["errors"]) or "no errors"
+        qual = " | ".join(f"{k}: -{fmt_num(quality_deduction(r[k]))} {r[k]['issue']}" for k in ("language", "delivery", "pronunciation"))
+        lines.append(f"Segment {it[0]}: {errs}. Quality: {qual}")
+    lines.append("\nWrite the ANALYSIS now, following the ANALYSIS section of your instructions. Plain Persian text only, no markdown, no lists.")
+    text = (await gemini_call("\n".join(lines), system_prompt=get_prompt(test_type))).strip()
+    if text:
+        with db() as conn:
+            conn.execute("INSERT OR REPLACE INTO submission_analysis (submission_id, text) VALUES (?, ?)", (sid, text))
+            conn.commit()
+
+
+def problem_section(sid, items, results):
+    parts = ["\n━━━━━━━━━━━━━━━━━━\n🔎 تحلیل مشکلات کاربر (برای استاد)", digest_text(build_problem_digest(items, results))]
+    text = get_analysis(sid)
+    if text:
+        parts.append("\n💬 " + text)
+    return "\n".join(parts)
+
+
 # ---------- کارنامه‌ی پیشنهادی: ساخت متن و همگام‌سازی با نتایج ذخیره‌شده ----------
 def build_suggestion_text(label, user_id, report, tot, test_type):
     return (
@@ -1413,6 +1734,7 @@ def build_suggestion_text(label, user_id, report, tot, test_type):
         f"🧮 {tot['note']}\n\n"
         "ℹ️ با دکمه‌ی اول، این نمره را تایید می‌کنید (یا دستی وارد می‌کنید)، بعد نظر استاد (و برای تعیین سطح، تمرین‌ها) "
         "و در آخر پیش‌نمایش نهایی را می‌بینید."
+        + ("\n🔎 تحلیل مشکلات کاربر (کی‌پوینت‌های میجر و ماینر و مشکل‌های تکراری) در «جزئیات کارنامه» آمده است." if test_type == "placement" else "")
     )
 
 
@@ -1469,6 +1791,8 @@ def build_details_text(sub, items, results):
         lines.append(f"\n🏅 نمره‌ی کل محاسبه‌شده: {fmt_num(tot['overall'])} / {overall_max(test_type)} {overall_badge(tot['overall'], test_type)}")
         lines.append(f"🧮 {tot['note']}")
         out.append("\n".join(lines))
+        if test_type == "placement":
+            out.append(problem_section(sub[0], items, results))
 
     for it in items:
         idx, _v, _sf, seg_lang, _mime, seg_key, seg_source = it
@@ -1502,17 +1826,7 @@ def build_details_text(sub, items, results):
             out.append(f"\n📝 متن شنیده‌شده از پاسخ کاربر:\n{r['transcript']}")
         if r["errors"]:
             out.append("\n❗ اشکالات ترجمه:")
-            for i, e in enumerate(r["errors"], 1):
-                block = [f"{i}) {ERROR_TYPES_FA[e['type']]}  (−{fmt_num(e['deduction'])})"]
-                if e["source_part"]:
-                    block.append(f"   📌 متن اصلی: {e['source_part']}")
-                if e["candidate_part"]:
-                    block.append(f"   🗣 پاسخ کاربر: {e['candidate_part']}")
-                if e["correct_translation"]:
-                    block.append(f"   ✅ ترجمه‌ی درست: {e['correct_translation']}")
-                if e["explanation"]:
-                    block.append(f"   💬 {e['explanation']}")
-                out.append("\n".join(block))
+            out.extend(error_blocks(r["errors"]))
         if seg_source:
             out.append(f"\n📌 متن اصلی سگمنت:\n{seg_source}")
         if seg_key:
@@ -1641,6 +1955,14 @@ async def run_ai_grading(sid, admin_chat_id):
         seg_state[idx]["summary"] = f"🎯 {fmt_num(result['accuracy'])}/{fmt_num(result['seg_max'])}"
         await refresh()
 
+    # ---- ماک تعیین سطح: تحلیل مشکلات کاربر (اگر خطا بدهد رد می‌شود و تصحیح را خراب نمی‌کند) ----
+    if test_type == "placement":
+        try:
+            await refresh(note="🔎 در حال تحلیل مشکلات کاربر...")
+            await ensure_analysis(sid, test_type, items, results)
+        except Exception as err:
+            logging.warning(f"problem analysis skipped: {err}")
+
     # ---- همه‌ی سگمنت‌ها تمام شد: ساخت کارنامه ----
     report = build_user_report(test_title, test_type, items, results)
     tot = compute_totals(test_type, [results[it[0]] for it in items if it[0] in results])
@@ -1664,10 +1986,10 @@ async def run_ai_grading(sid, admin_chat_id):
     ])
     await send_long(admin_chat_id, build_suggestion_text(label, user_id, report, tot, test_type), reply_markup=kb)
 
-    # ویس‌های کاربر زیر کارنامه
+    # ویس‌های کاربر زیر کارنامه، هرکدام همراه اشکالات ترجمه‌ی همان سگمنت
     for it in items:
         try:
-            await bot.send_voice(admin_chat_id, voice=it[1], caption=f"🎙 ویس سگمنت {it[0]} - {label}")
+            await send_voice_with_errors(admin_chat_id, it[1], f"🎙 ویس سگمنت {it[0]} - {label}", (results.get(it[0]) or {}).get("errors"))
             await asyncio.sleep(0.3)
         except Exception as err:
             logging.error(f"send voice to admin {admin_chat_id}: {err}")
@@ -1686,6 +2008,41 @@ WELCOME_TEXT = (
     "4️⃣ بعد از آخرین سگمنت، پاسخ‌های شما تصحیح می‌شود و کارنامه تا چند ساعت دیگر همین‌جا برایتان ارسال خواهد شد.\n\n"
     "⚠️ لطفاً هر آزمون را فقط یک‌بار بدهید؛ تکرار یک آزمون کمکی به پیشرفت شما نمی‌کند."
 )
+
+MOCK_WARNING_TEXT = (
+    "⚠️ قبل از شروع ماک کامل، لطفاً این را بخوانید\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "این ماک را فقط زمانی بدهید که برای آزمون اصلی آماده شده‌اید، یا به زمان آزمون اصلی نزدیک هستید و آن را رزرو کرده‌اید.\n\n"
+    "در غیر این صورت، برای فهمیدن مشکلات و ضعف‌های خودتان حتماً از «ماک تعیین سطح» استفاده کنید.\n"
+    "━━━━━━━━━━━━━━━━━━"
+)
+
+MOCK_BLOCK_TEXT = (
+    "⚠️ شما قبلاً یک «ماک کامل» انجام داده‌اید.\n\n"
+    "برای انجام ماک کامل بعدی لازم است اجازه‌ی ادمین را بگیرید.\n"
+    "💡 تا آن زمان، برای شناخت و رفع مشکلات خودتان از «ماک تعیین سطح» استفاده کنید.\n\n"
+    "لطفاً با ادمین هماهنگ کنید:\n"
+    f"{ADMIN_CONTACT}"
+)
+
+mock_notified = set()   # کاربرانی که خبر ماک کامل بعدی‌شان به ادمین رسیده و هنوز تصمیمی نگرفته (برای جلوگیری از پیام تکراری)
+
+
+def completed_mocks(user_id):
+    with db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM submissions WHERE user_id = ? AND test_type = 'mock'", (user_id,)).fetchone()[0]
+
+
+def mock_extra(user_id):
+    with db() as conn:
+        row = conn.execute("SELECT extra FROM mock_grants WHERE user_id = ?", (user_id,)).fetchone()
+    return row[0] if row else 0
+
+
+def mock_allowed(user_id, test_id):
+    """ماک کامل: بار اول آزاد؛ بعد از آن فقط با اجازه‌ی ادمین (اجازه‌ی ماک اضافه، یا اجازه‌ی تکرار همین آزمون)."""
+    return completed_mocks(user_id) == 0 or mock_extra(user_id) > 0 or has_retake_grant(user_id, test_id)
+
 
 retake_notified = set()   # (user_id, test_id) هایی که خبرشان به ادمین رسیده و هنوز تصمیمی نگرفته (برای جلوگیری از پیام تکراری)
 
@@ -1859,10 +2216,54 @@ MOCK_RULES_TEXT = (
 )
 
 
+@dp.callback_query(F.data.startswith("mockok_"))
+async def admin_mock_ok(callback: CallbackQuery):
+    """ادمین اجازه می‌دهد کاربر یک ماک کامل دیگر هم بدهد (بی‌صدا؛ پیامی برای کاربر نمی‌رود)."""
+    if not await require_admin(callback):
+        return
+    uid = int(callback.data.split("_")[1])
+    with db() as conn:
+        conn.execute("INSERT INTO mock_grants (user_id, extra) VALUES (?, 1) ON CONFLICT(user_id) DO UPDATE SET extra = extra + 1", (uid,))
+        conn.commit()
+    mock_notified.discard(uid)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("✅ اجازه داده شد. کاربر می‌تواند یک ماک کامل دیگر هم بدهد.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("mockno_"))
+async def admin_mock_no(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    uid = int(callback.data.split("_")[1])
+    mock_notified.discard(uid)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("❌ رد شد. کاربر نمی‌تواند ماک کامل بعدی را بدهد.")
+    await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("start_test_"))
 async def user_start_test(callback: CallbackQuery, state: FSMContext):
-    test_id = int(callback.data.split("_")[2])
+    await begin_test(callback, state, int(callback.data.split("_")[2]))
 
+
+@dp.callback_query(F.data.startswith("mock_go_"))
+async def mock_go(callback: CallbackQuery, state: FSMContext):
+    """دکمه‌ی «آماده‌ام» بعد از هشدار ماک کامل."""
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await begin_test(callback, state, int(callback.data.split("_")[2]), confirmed=True)
+
+
+async def begin_test(callback: CallbackQuery, state: FSMContext, test_id, confirmed=False):
     with db() as conn:
         test_row = conn.execute("SELECT title, test_type, intro_file_id FROM tests WHERE id = ?", (test_id,)).fetchone()
         segments = conn.execute(
@@ -1882,9 +2283,42 @@ async def user_start_test(callback: CallbackQuery, state: FSMContext):
 
     test_title, test_type, intro_file_id = test_row
 
-    # آزمون تکراری: بدون اجازه‌ی ادمین نمی‌شود دوباره داد
     uid = callback.from_user.id
-    if has_done_test(uid, test_id) and not has_retake_grant(uid, test_id):
+    if test_type == "mock":
+        # ماک کامل: بار اول آزاد است؛ ماک کامل بعدی (هر آزمونی) فقط با اجازه‌ی ادمین
+        if not mock_allowed(uid, test_id):
+            await callback.message.answer(MOCK_BLOCK_TEXT)
+            await callback.answer()
+            if uid not in mock_notified:
+                mock_notified.add(uid)
+                await notify_admins(
+                    "🔁 درخواست ماک کامل بعدی\n"
+                    "━━━━━━━━━━━━━━━━\n"
+                    f"👤 کاربر: {user_label(callback.from_user)}\n"
+                    f"📚 ماک درخواستی: {test_title}\n"
+                    f"🎯 ماک‌های کامل انجام‌شده: {completed_mocks(uid)}\n"
+                    "به این کاربر گفته شد که با ادمین هماهنگ کند.\n"
+                    "━━━━━━━━━━━━━━━━\n"
+                    "اجازه می‌دهید ماک کامل بعدی را بدهد؟",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="✅ بله، اجازه‌ی یک ماک کامل دیگر", callback_data=f"mockok_{uid}")],
+                        [InlineKeyboardButton(text="❌ نه", callback_data=f"mockno_{uid}")],
+                    ]),
+                )
+            return
+        if not confirmed:
+            # هشدار قبل از شروع ماک کامل
+            await callback.message.answer(
+                MOCK_WARNING_TEXT,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ آماده‌ام، شروع ماک کامل", callback_data=f"mock_go_{test_id}")],
+                    [InlineKeyboardButton(text="🎯 برگشت (ماک تعیین سطح می‌دهم)", callback_data="nav_home")],
+                ]),
+            )
+            await callback.answer()
+            return
+    # آزمون تکراری (تعیین سطح): بدون اجازه‌ی ادمین نمی‌شود دوباره داد
+    elif has_done_test(uid, test_id) and not has_retake_grant(uid, test_id):
         await callback.message.answer(
             "⚠️ شما قبلاً این آزمون را داده‌اید.\n\n"
             "انجام دوباره‌ی یک آزمون تکراری کمکی به پیشرفت شما نمی‌کند 🙂\n"
@@ -2095,6 +2529,10 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
         )
         sid = cur.lastrowid
         cur.execute("DELETE FROM retake_grants WHERE user_id = ? AND test_id = ?", (user_id, test_id))
+        if test_type == "mock":
+            prior = cur.execute("SELECT COUNT(*) FROM submissions WHERE user_id = ? AND test_type = 'mock' AND id < ?", (user_id, sid)).fetchone()[0]
+            if prior >= 1:   # این یک ماک «اضافه» بود: یک اجازه مصرف می‌شود
+                cur.execute("UPDATE mock_grants SET extra = MAX(extra - 1, 0) WHERE user_id = ?", (user_id,))
         for i, seg in enumerate(segments):
             row_dur = cur.execute("SELECT duration FROM segments WHERE id = ?", (seg[0],)).fetchone()
             cur.execute(
@@ -2677,6 +3115,7 @@ async def show_admin_panel(message: Message, edit=False):
         [InlineKeyboardButton(text="✏️ مدیریت و حذف آزمون‌ها/سگمنت‌ها", callback_data="admin_manage_tests")],
         [InlineKeyboardButton(text="🧠 ویرایش پرامپت تصحیح", callback_data="admin_edit_prompt")],
         [InlineKeyboardButton(text="🤖 تغییر مدل Gemini", callback_data="admin_edit_model")],
+        [InlineKeyboardButton(text="🔑 کلیدهای Gemini (سهمیه‌ی روزانه)", callback_data="admin_keys")],
         [InlineKeyboardButton(text="💾 پشتیبان‌گیری از دیتابیس", callback_data="admin_backup")],
         [InlineKeyboardButton(text="📢 ارسال نوتیفیکیشن", callback_data="admin_broadcast")],
         [InlineKeyboardButton(text="📊 مشاهده نتایج", callback_data="admin_view_results")],
@@ -2808,7 +3247,7 @@ async def admin_edit_prompt(callback: CallbackQuery, state: FSMContext):
     ]
     await callback.message.answer(
         "🧠 پرامپت تصحیح کدام نوع آزمون را می‌خواهید ویرایش کنید؟\n\n"
-        "هر نوع پرامپت جدا دارد. اگر برای یک نوع پرامپت جدا نگذاشته باشید، از پرامپت مشترک/پیش‌فرض استفاده می‌شود.",
+        "هر نوع پرامپت جدا دارد. اگر برای یک نوع پرامپت اختصاصی نگذاشته باشید، از پرامپت پیش‌فرض داخلی همان نوع استفاده می‌شود.",
         reply_markup=with_nav(chat_id, rows),
     )
     await refresh_reply_kb(chat_id)
@@ -2832,23 +3271,22 @@ async def admin_pick_prompt_type(callback: CallbackQuery, state: FSMContext):
     preview = current[:600] + ("..." if len(current) > 600 else "")
     await callback.message.answer(
         f"🧠 پرامپت {TEST_TYPE_FA[ptype]} ({len(current)} کاراکتر"
-        f"{'' if own else '، مشترک/پیش‌فرض'}):\n\n{preview}\n\n"
+        f"{'، اختصاصی (آپلودشده)' if own else '، پیش‌فرض داخلی'}):\n\n{preview}\n\n"
         "──────────\n"
-        "پرامپت جدید را در «یک پیام» بفرستید.\n"
-        "• برای حذف پرامپت اختصاصی این نوع بنویسید: default\n"
+        "پرامپت جدید را بفرستید: در «یک پیام»، یا اگر از ۴۰۹۶ کاراکتر بلندتر است در «چند پیام پشت‌سرهم» (ربات خودش بخش‌ها را می‌چسباند)، یا به‌صورت فایل .txt.\n"
+        "• برای برگشت به پرامپت پیش‌فرض داخلی بنویسید: default\n"
         "• برای لغو بنویسید: cancel",
         reply_markup=with_nav(chat_id),
     )
     await callback.answer()
 
 
-@dp.message(AdminStates.waiting_for_prompt, F.text)
-async def save_prompt(message: Message, state: FSMContext):
+async def apply_new_prompt(message: Message, state: FSMContext, new_prompt, from_file=False, source=None):
     data = await state.get_data()
     ptype = data.get("prompt_type")
     key = prompt_key(ptype)
     type_label = TEST_TYPE_FA.get(ptype, "مشترک")
-    new_prompt = message.text.strip()
+    new_prompt = new_prompt.strip()
 
     if new_prompt.lower() == "cancel":
         await state.clear()
@@ -2858,7 +3296,7 @@ async def save_prompt(message: Message, state: FSMContext):
     if new_prompt.lower() == "default":
         del_setting(key)
         await state.clear()
-        await message.answer(f"✅ پرامپت اختصاصی {type_label} حذف شد (از پرامپت مشترک/پیش‌فرض استفاده می‌شود).")
+        await message.answer(f"✅ پرامپت اختصاصی {type_label} حذف شد؛ از این به بعد پرامپت پیش‌فرض داخلی استفاده می‌شود.")
         return
 
     if len(new_prompt) < 30:
@@ -2875,26 +3313,115 @@ async def save_prompt(message: Message, state: FSMContext):
         await gemini_call("Connection test: reply with the single word OK.", system_prompt=new_prompt, attempts=1)
         test_line = f"✅ تست Gemini موفق بود (کلید API و مدل «{get_model()}» درست کار می‌کنند)."
     except Exception as e:
+        hint, raw = explain_gemini_error(e)
         test_line = (
-            f"⚠️ پرامپت ذخیره شد ولی تست Gemini خطا داد:\n{str(e)[:600]}\n\n"
-            "اگر خطا درباره‌ی مدل است، از پنل ادمین > «تغییر مدل Gemini» مدل را عوض کنید."
+            f"⚠️ پرامپت ذخیره شد ولی تست Gemini خطا داد:\n🔎 {hint}\n({raw[:300]})\n\n"
+            "اگر خطا درباره‌ی مدل یا سهمیه است، از پنل ادمین > «تغییر مدل Gemini» مدل را عوض کنید."
         )
 
     warn = ""
-    if len(new_prompt) >= 3900:
-        warn = "\n⚠️ پرامپت شما خیلی بلند است. تلگرام پیام‌های بالای ۴۰۹۶ کاراکتر را تکه‌تکه می‌کند و ممکن است فقط بخش اول ذخیره شده باشد."
+    if not from_file and len(new_prompt) >= 3900:
+        warn = "\n⚠️ پرامپت شما خیلی بلند است. تلگرام پیام‌های بالای ۴۰۹۶ کاراکتر را تکه‌تکه می‌کند و ممکن است فقط بخش اول ذخیره شده باشد. برای پرامپت‌های بلند، آن را به‌صورت فایل .txt بفرستید."
 
     preview = new_prompt[:300] + ("..." if len(new_prompt) > 300 else "")
     await status.edit_text(
-        f"{'✅ پرامپت ' + type_label + ' ذخیره شد' if saved_ok else '❌ ذخیره ناموفق بود'} ({len(new_prompt)} کاراکتر)\n\n"
+        f"{'✅ پرامپت ' + type_label + ' ذخیره شد' if saved_ok else '❌ ذخیره ناموفق بود'} ({len(new_prompt)} کاراکتر{('، ' + source) if source else ('، از فایل' if from_file else '')})\n\n"
         f"{test_line}{warn}\n\nشروع پرامپت:\n{preview}",
         reply_markup=with_nav(message.chat.id),
     )
 
 
+# ---------- پرامپت چندتکه: پیام‌های پشت‌سرهم جمع و بعد با هم ذخیره می‌شوند ----------
+prompt_buffers = {}                                      # chat_id -> {"parts", "task", "state", "message"}
+PROMPT_PART_WAIT = int(os.environ.get("PROMPT_PART_WAIT", "6"))   # ثانیه سکوت بعد از آخرین بخش، تا ذخیره‌ی خودکار
+
+
+async def _finalize_prompt_buffer(chat_id, by_button=False):
+    buf = prompt_buffers.pop(chat_id, None)
+    if not buf:
+        return
+    task = buf.get("task")
+    if task and by_button:
+        task.cancel()
+    cur = await buf["state"].get_state()
+    if cur != AdminStates.waiting_for_prompt.state:   # ادمین از این صفحه رفته است
+        return
+    await apply_new_prompt(buf["message"], buf["state"], "\n".join(buf["parts"]), source=f"از {len(buf['parts'])} پیام")
+
+
+async def _prompt_auto_finalize(chat_id):
+    try:
+        await asyncio.sleep(PROMPT_PART_WAIT)
+    except asyncio.CancelledError:
+        return
+    await _finalize_prompt_buffer(chat_id)
+
+
+@dp.message(AdminStates.waiting_for_prompt, F.text)
+async def save_prompt(message: Message, state: FSMContext):
+    chat_id = message.chat.id
+    text = message.text
+    buf = prompt_buffers.get(chat_id)
+    if text.strip().lower() in ("cancel", "default"):
+        if buf:
+            if buf.get("task"):
+                buf["task"].cancel()
+            prompt_buffers.pop(chat_id, None)
+        await apply_new_prompt(message, state, text)
+        return
+    if buf or len(text) >= 3500:      # پیام خیلی بلند = احتمالاً بخش اول یک پرامپت چندتکه
+        if not buf:
+            buf = prompt_buffers[chat_id] = {"parts": [], "task": None, "state": state, "message": message}
+        buf["parts"].append(text)
+        buf["message"] = message
+        if buf["task"]:
+            buf["task"].cancel()
+        buf["task"] = asyncio.create_task(_prompt_auto_finalize(chat_id))
+        background_tasks.add(buf["task"])
+        buf["task"].add_done_callback(background_tasks.discard)
+        total = sum(len(x) for x in buf["parts"])
+        await message.answer(
+            f"📥 بخش {len(buf['parts'])} دریافت شد (جمع تا الان: {total} کاراکتر).\n"
+            f"اگر بخش دیگری هست همین حالا بفرستید؛ وگرنه بعد از {PROMPT_PART_WAIT} ثانیه خودکار ذخیره می‌شود، یا دکمه‌ی زیر را بزنید.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ تمام شد، ذخیره کن", callback_data="prompt_done")]]),
+        )
+        return
+    await apply_new_prompt(message, state, text)
+
+
+@dp.callback_query(AdminStates.waiting_for_prompt, F.data == "prompt_done")
+async def prompt_done(callback: CallbackQuery, state: FSMContext):
+    if not await require_admin(callback):
+        return
+    await callback.answer()
+    await _finalize_prompt_buffer(callback.message.chat.id, by_button=True)
+
+
+@dp.message(AdminStates.waiting_for_prompt, F.document)
+async def save_prompt_file(message: Message, state: FSMContext):
+    """پرامپت به‌صورت فایل .txt (برای پرامپت‌های بلندتر از ۴۰۹۶ کاراکتر)."""
+    doc = message.document
+    if not (doc.file_name or "").lower().endswith((".txt", ".md")):
+        await message.answer("⚠️ فقط فایل متنی (.txt) قبول است. برای لغو بنویسید: cancel", reply_markup=with_nav(message.chat.id))
+        return
+    if (doc.file_size or 0) > 200 * 1024:
+        await message.answer("⚠️ فایل خیلی بزرگ است (بیشتر از ۲۰۰ کیلوبایت). پرامپت را کوتاه‌تر کنید.", reply_markup=with_nav(message.chat.id))
+        return
+    try:
+        raw = await download_bytes(doc.file_id)
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        await message.answer("⚠️ فایل باید با کدگذاری UTF-8 ذخیره شده باشد (در Notepad: Save As ← Encoding: UTF-8).", reply_markup=with_nav(message.chat.id))
+        return
+    except Exception as err:
+        await message.answer(f"❌ دانلود فایل ناموفق بود: {str(err)[:200]}", reply_markup=with_nav(message.chat.id))
+        return
+    await apply_new_prompt(message, state, text, from_file=True)
+
+
 @dp.message(AdminStates.waiting_for_prompt)
 async def save_prompt_invalid(message: Message):
-    await message.answer("⚠️ فقط متن بفرستید (نه فایل/عکس/ویس). برای لغو بنویسید: cancel")
+    await message.answer("⚠️ فقط متن یا فایل .txt بفرستید (نه عکس/ویس). برای لغو بنویسید: cancel")
 
 
 # ---- 12-ب: تغییر مدل Gemini (انتخاب با دکمه) ----
@@ -3048,6 +3575,154 @@ async def models_test_all(callback: CallbackQuery):
         "🧪 نتیجه‌ی تست مدل‌ها\n\n" + "\n".join(lines) + summary + "\n\nℹ️ هر تست یک درخواست کوچک است و از سهمیه‌ی روزانه‌ی کلیدتان کم می‌شود.",
         with_nav(chat_id, rows), edit=True,
     )
+
+
+# ---------- مدیریت کلیدهای Gemini ----------
+async def render_keys_screen(message: Message, edit=True, notice=None):
+    chat_id = message.chat.id
+    keys = all_gemini_keys()
+    now = time.time()
+    lines = ["🔑 کلیدهای Gemini (هر کلید یک حساب/پروژه با سهمیه‌ی روزانه‌ی جدا)", ""]
+    if notice:
+        lines += [notice, ""]
+    rows = []
+    for it in keys:
+        active = it["fp"] == _active_key["fp"]
+        exh = now - key_exhausted.get(it["fp"], 0) < KEY_COOLDOWN
+        status = "🟢 فعال" if active else ("⚠️ سهمیه‌ی روزانه تمام شده" if exh else "⚪ آماده")
+        lines.append(f"{status}   {it['mask']}  — {it['label'] or 'کلید'} ({'Render' if it['source'] == 'env' else 'اضافه‌شده در ربات'})")
+        r = []
+        if not active:
+            r.append(InlineKeyboardButton(text=f"✅ استفاده از {it['mask']}", callback_data=f"usekey_{it['fp']}"))
+        if it["source"] == "db":
+            r.append(InlineKeyboardButton(text=f"🗑 حذف {it['mask']}", callback_data=f"delkey_{it['fp']}"))
+        if r:
+            rows.append(r)
+    lines.append(f"\n🔁 تعویض خودکار وقتی سهمیه‌ی روزانه تمام شد: {'روشن ✅' if auto_switch_enabled() else 'خاموش ❌'}")
+    if len(keys) < 2:
+        lines.append("ℹ️ فقط یک کلید دارید؛ برای تعویض، یک کلید دیگر اضافه کنید.")
+    rows.append([InlineKeyboardButton(text="➕ افزودن کلید جدید", callback_data="addkey")])
+    rows.append([InlineKeyboardButton(text="🧪 تست کلید فعال", callback_data="keytest"),
+                 InlineKeyboardButton(text=f"🔁 تعویض خودکار: {'خاموش کن' if auto_switch_enabled() else 'روشن کن'}", callback_data="keyauto")])
+    await show_screen(message, "\n".join(lines), with_nav(chat_id, rows), edit)
+
+
+@dp.callback_query(F.data == "admin_keys")
+async def admin_keys(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    chat_id = callback.message.chat.id
+    nav_enter(chat_id, "admin_keys", "کلیدهای Gemini")
+    await callback.answer()
+    await render_keys_screen(callback.message, edit=False)
+    await refresh_reply_kb(chat_id)
+
+
+@dp.callback_query(F.data.startswith("usekey_"))
+async def use_key(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    fp = callback.data[len("usekey_"):]
+    item = next((k for k in all_gemini_keys() if k["fp"] == fp), None)
+    if not item:
+        await callback.answer("این کلید پیدا نشد.", show_alert=True)
+        return
+    _use_key(item)
+    key_exhausted.pop(fp, None)
+    await callback.answer("✅ فعال شد")
+    await render_keys_screen(callback.message, edit=True, notice=f"✅ کلید {item['mask']} فعال شد.")
+
+
+@dp.callback_query(F.data.startswith("delkey_"))
+async def del_key(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    fp = callback.data[len("delkey_"):]
+    lst = db_gemini_keys()
+    keep = [x for x in lst if _key_fp(x["key"]) != fp]
+    if len(keep) == len(lst):
+        await callback.answer("این کلید پیدا نشد.", show_alert=True)
+        return
+    set_setting("gemini_extra_keys", json.dumps(keep, ensure_ascii=False))
+    if _active_key["fp"] == fp:
+        first = all_gemini_keys()[0]
+        _use_key(first)
+    await callback.answer("🗑 حذف شد")
+    await render_keys_screen(callback.message, edit=True, notice="🗑 کلید حذف شد.")
+
+
+@dp.callback_query(F.data == "keyauto")
+async def key_auto(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    set_setting("gemini_auto_switch", "0" if auto_switch_enabled() else "1")
+    await callback.answer()
+    await render_keys_screen(callback.message, edit=True)
+
+
+@dp.callback_query(F.data == "addkey")
+async def add_key(callback: CallbackQuery, state: FSMContext):
+    if not await require_admin(callback):
+        return
+    await state.set_state(AdminStates.waiting_for_api_key)
+    await callback.answer()
+    await callback.message.answer(
+        "🔑 کلید API جدید Gemini را بفرستید (از aistudio.google.com ← Get API key؛ بهتر است از یک اکانت/پروژه‌ی دیگر باشد).\n\n"
+        "🔒 ربات پیام شما را بلافاصله پاک می‌کند و کلید را فقط با چهار رقم آخرش نشان می‌دهد.\n"
+        "برای لغو بنویسید: cancel",
+        reply_markup=with_nav(callback.message.chat.id),
+    )
+
+
+@dp.message(AdminStates.waiting_for_api_key, F.text)
+async def save_api_key(message: Message, state: FSMContext):
+    key = message.text.strip()
+    try:
+        await message.delete()   # کلید توی چت نماند
+    except Exception:
+        pass
+    if key.lower() == "cancel":
+        await state.clear()
+        await message.answer("لغو شد.", reply_markup=with_nav(message.chat.id))
+        return
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{20,}", key):
+        await message.answer("⚠️ این شبیه یک کلید API نیست. دوباره بفرستید، یا برای لغو بنویسید: cancel")
+        return
+    if any(k["key"] == key for k in all_gemini_keys()):
+        await message.answer("ℹ️ این کلید از قبل ثبت شده است.", reply_markup=with_nav(message.chat.id))
+        await state.clear()
+        return
+    status = await message.answer("⏳ در حال تست کلید...")
+    warn = ""
+    try:
+        tmp = genai.Client(api_key=key)
+        await asyncio.wait_for(tmp.aio.models.generate_content(model=get_model(), contents="Reply with the single word OK."), timeout=40)
+    except Exception as e:
+        hint, raw = explain_gemini_error(e)
+        low = raw.lower()
+        if ("api key" in low and ("not valid" in low or "invalid" in low)) or "api_key_invalid" in low:
+            await safe_edit(status, f"❌ این کلید نامعتبر است و ذخیره نشد:\n{hint}\nدوباره بفرستید، یا برای لغو بنویسید: cancel")
+            return
+        warn = f"\n⚠️ کلید ثبت شد ولی تست یک خطا داد: {hint}"
+    lst = db_gemini_keys()
+    lst.append({"key": key, "label": f"کلید {len(env_gemini_keys()) + len(lst) + 1}"})
+    set_setting("gemini_extra_keys", json.dumps(lst, ensure_ascii=False))
+    await state.clear()
+    await render_keys_screen(status, edit=True, notice=f"✅ کلید جدید (…{key[-4:]}) اضافه شد." + warn)
+
+
+@dp.callback_query(F.data == "keytest")
+async def key_test(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    await callback.answer("⏳ در حال تست...")
+    try:
+        await asyncio.wait_for(gemini.aio.models.generate_content(model=get_model(), contents="Reply with the single word OK."), timeout=40)
+        notice = f"✅ کلید فعال سالم است و مدل «{get_model()}» جواب داد."
+    except Exception as e:
+        hint, raw = explain_gemini_error(e)
+        notice = f"❌ کلید فعال خطا داد:\n🔎 {hint}\n({raw[:200]})"
+    await render_keys_screen(callback.message, edit=True, notice=notice)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3667,6 +4342,7 @@ async def main():
     flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
     logging.info("Flask web server started.")
+    apply_saved_gemini_key()   # کلیدی که آخرین بار فعال بوده دوباره فعال می‌شود
     logging.info(f"Gemini model in use: {get_model()}")
     await bot.delete_webhook(drop_pending_updates=True)
 
