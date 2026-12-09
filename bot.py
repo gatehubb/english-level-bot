@@ -2229,22 +2229,64 @@ def menu_intro_text():
         "حالا یکی از گزینه‌های پایین رو انتخاب کن 👇"
     )
 
-async def show_main_menu(message: Message, edit=False):
-    """منوی اصلی کاربر: خوش‌آمدگویی + توضیح سه نوع آزمون + لیست آزمون‌ها."""
-    chat_id = message.chat.id
-    with db() as conn:
-        tests = conn.execute("SELECT id, title, test_type FROM tests").fetchall()
+CATEGORY_ORDER = ("placement", "practice", "mock")
 
-    if not tests:
+CATEGORY_HEADER = {
+    "placement": "🎯 امتحان تعیین سطح\n\nبرای شناختن نقطه‌ضعف‌هات و اینکه از کجا شروع کنی. یکی از آزمون‌های زیر رو انتخاب کن 👇",
+    "practice": "📚 تمرین روزانه\n\nدیالوگ‌هایی سخت‌تر از آزمون اصلی؛ خروجی: ویس خودت + اشکالات ترجمه، بدون نمره. یکی رو انتخاب کن 👇",
+    "mock": "📝 ماک کامل\n\nشبیه‌سازی کامل آزمون رسمی با کارنامه و نمره. یکی رو انتخاب کن 👇",
+}
+
+
+def tests_by_type():
+    """آزمون‌ها را بر اساس نوع گروه‌بندی می‌کند: {"placement": [(id, title), ...], ...}"""
+    with db() as conn:
+        rows = conn.execute("SELECT id, title, test_type FROM tests ORDER BY id").fetchall()
+    groups = {t: [] for t in CATEGORY_ORDER}
+    for t_id, title, t_type in rows:
+        groups.setdefault(t_type, []).append((t_id, title))
+    return groups
+
+
+async def show_main_menu(message: Message, edit=False):
+    """منوی اصلی کاربر: متن خوش‌آمد + سه دکمه‌ی دسته‌بندی."""
+    chat_id = message.chat.id
+    groups = tests_by_type()
+
+    if not any(groups.values()):
         await show_screen(message, "سلام! در حال حاضر هیچ آزمونی فعال نشده است.", None, edit)
-    else:
-        order = {"placement": 0, "practice": 1, "mock": 2}
-        tests = sorted(tests, key=lambda t: (order.get(t[2], 9), t[0]))
-        buttons = []
-        for t_id, t_title, t_type in tests:
-            type_label = TEST_TYPE_FA.get(t_type, "📝 آزمون")
-            buttons.append([InlineKeyboardButton(text=f"{type_label}: {t_title}", callback_data=f"start_test_{t_id}")])
-        await show_screen(message, menu_intro_text(), InlineKeyboardMarkup(inline_keyboard=buttons), edit)
+        await refresh_reply_kb(chat_id)
+        return
+
+    buttons = []
+    for t_type in CATEGORY_ORDER:
+        n = len(groups.get(t_type, []))
+        label = TEST_TYPE_FA[t_type]
+        if t_type == "mock" and not (has_mock_access(chat_id) or is_admin_user(chat_id)):
+            label += " 🔒"
+        buttons.append([InlineKeyboardButton(text=f"{label} ({n})", callback_data=f"tcat_{t_type}")])
+
+    await show_screen(message, menu_intro_text(), InlineKeyboardMarkup(inline_keyboard=buttons), edit)
+    await refresh_reply_kb(chat_id)
+
+
+async def show_category(message: Message, t_type, edit=False):
+    """لیست آزمون‌های یک دسته + دکمه‌های بازگشت."""
+    chat_id = message.chat.id
+    tests = tests_by_type().get(t_type, [])
+    text = CATEGORY_HEADER.get(t_type, "یکی از آزمون‌ها را انتخاب کنید 👇")
+
+    if t_type == "practice":
+        lim = practice_limit()
+        left = max(0, lim - practice_done_today(chat_id))
+        text += f"\n\n📊 سهمیه‌ی امروزت: {left} از {lim} دیالوگ باقی مانده."
+    if t_type == "mock" and not (has_mock_access(chat_id) or is_admin_user(chat_id)):
+        text += f"\n\n🔒 برای شروع ماک کامل باید ادمین اجازه بده. هماهنگی: {ADMIN_CONTACT}"
+    if not tests:
+        text += "\n\n⏳ هنوز آزمونی در این بخش اضافه نشده است."
+
+    rows = [[InlineKeyboardButton(text=f"▶️ {title}", callback_data=f"start_test_{t_id}")] for t_id, title in tests]
+    await show_screen(message, text, with_nav(chat_id, rows), edit)
     await refresh_reply_kb(chat_id)
 
 
@@ -2260,9 +2302,10 @@ async def render_screen(key, message: Message, edit=False):
         await render_manage_tests(message, edit)
     elif key.startswith("admin_test:"):
         await render_manage_single_test(message, int(key.split(":")[1]), edit)
+    elif key.startswith("cat:"):
+        await show_category(message, key.split(":", 1)[1], edit)
     else:
         await show_main_menu(message, edit)
-
 
 @dp.message(F.text.in_(["/start", BTN_START]) | F.text.startswith(BTN_HOME))
 async def cmd_start_or_menu(message: Message, state: FSMContext):
@@ -2326,6 +2369,21 @@ async def cb_nav_home(callback: CallbackQuery, state: FSMContext):
     nav_reset(callback.message.chat.id)
     await callback.answer()
     await show_main_menu(callback.message, edit=True)
+
+@dp.callback_query(F.data.startswith("tcat_"))
+async def cb_test_category(callback: CallbackQuery, state: FSMContext):
+    """کلیک روی یکی از سه دسته‌ی منوی اصلی."""
+    t_type = callback.data[len("tcat_"):]
+    if t_type not in TEST_TYPE_FA:
+        await callback.answer("این بخش پیدا نشد.", show_alert=True)
+        return
+    await state.clear()
+    await stop_timer(callback.message.chat.id)
+    await callback.answer()
+    chat_id = callback.message.chat.id
+    nav_reset(chat_id)
+    nav_enter(chat_id, f"cat:{t_type}", TEST_TYPE_FA[t_type])
+    await show_category(callback.message, t_type, edit=True)
 
 
 @dp.callback_query(F.data.startswith("retake_ok_"))
