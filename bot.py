@@ -3720,7 +3720,7 @@ async def render_model_screen(message: Message, edit=True, notice=None, extra_ro
     models, err = await get_selectable_models()
     current = get_model()
     rows = []
-      for name in models[:15]:
+    for name in models[:15]:
         mark = "✅ " if name == current else ""
         rows.append([InlineKeyboardButton(text=f"{mark}{name}", callback_data=f"setmodel_{name}")])
     rows.extend(extra_rows or [])
