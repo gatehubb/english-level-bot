@@ -231,6 +231,8 @@ DEFAULT_PROMPTS = {"mock": DEFAULT_PROMPT_MOCK, "placement": DEFAULT_PROMPT_PLAC
 # ══════════════════════════════════════════════════════════════════
 # [SECTION 4] وب‌سرور Flask (health check برای Render)
 # ══════════════════════════════════════════════════════════════════
+
+
 app = Flask(__name__)
 
 
@@ -3691,7 +3693,7 @@ async def save_prompt_invalid(message: Message):
 # ---- 12-ب: تغییر مدل Gemini (انتخاب با دکمه) ----
 # مدل‌هایی که برای تصحیح صوتی به درد نمی‌خورند (تولید صدا، تصویر، embedding و ...) در لیست نمایش داده نمی‌شوند.
 SKIP_MODEL_WORDS = ("tts", "live", "image", "transcribe", "native-audio", "robotics", "computer-use", "embedding", "veo", "imagen")
-FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+FALLBACK_MODELS = ["gemini-1.5-flash-8b", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 _model_cache = {"t": 0.0, "models": []}  # لیست مدل‌ها ۵ دقیقه کش می‌شود تا هر بار از گوگل نپرسیم
 
 
@@ -3703,7 +3705,7 @@ async def get_selectable_models():
         return _model_cache["models"], None
     try:
         models = await list_gemini_models()
-        models = sorted({m for m in models if not any(w in m for w in SKIP_MODEL_WORDS) and len("setmodel_" + m) <= 64}, reverse=True)
+        models = sorted({m for m in models if not any(w in m for w in SKIP_MODEL_WORDS) and len("setmodel_" + m) <= 64}, reverse=False)
         if not models:
             raise RuntimeError("لیست خالی بود")
         _model_cache.update(t=now, models=models)
@@ -3718,7 +3720,7 @@ async def render_model_screen(message: Message, edit=True, notice=None, extra_ro
     models, err = await get_selectable_models()
     current = get_model()
     rows = []
-    for name in models[:12]:
+      for name in models[:15]:
         mark = "✅ " if name == current else ""
         rows.append([InlineKeyboardButton(text=f"{mark}{name}", callback_data=f"setmodel_{name}")])
     rows.extend(extra_rows or [])
