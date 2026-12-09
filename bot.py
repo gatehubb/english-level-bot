@@ -35,6 +35,7 @@ import io
 import json
 import re
 import time
+import datetime
 import zipfile
 import asyncio
 import logging
@@ -91,7 +92,8 @@ ACCURACY_MAX = {"mock": 45, "placement": 45}
 WEIGHT_METRICS = {"duration": 1.0, "words": 1.0, "sentences": 1.0, "key_points": 1.0}
 # محدوده‌ی کسر نمره‌ی هر خطا و مقیاس نمره‌های زبان/ارائه/تلفظ داخل «پرامپت تصحیح» تعریف می‌شود
 # (از پنل ادمین قابل تغییر است)؛ کد فقط جلوی نمره‌های غیرمنطقی را می‌گیرد.
-TEST_TYPE_FA = {"placement": "🎯 تعیین سطح", "mock": "📝 ماک کامل"}
+TEST_TYPE_FA = {"placement": "🎯 تعیین سطح", "mock": "📝 ماک کامل", "practice": "📚 تمرین روزانه"}
+MOCK_STYLE = ("mock", "practice")   # این دو نوع به یک شکل برگزار می‌شوند: توضیحات یک‌بار، اینترو، سگمنت‌ها با تایمر و «آماده‌ای؟»
 
 CHANNEL_USERNAME = "@Free_naati"
 CHANNEL_LINK = "https://t.me/Free_naati"
@@ -201,7 +203,30 @@ Write 5 to 8 plain Persian sentences (about 100 to 170 words, no markdown) for t
 The software builds the report layout and all totals. Return only the structured data requested in each request and ignore any report template.
 """
 
-DEFAULT_PROMPTS = {"mock": DEFAULT_PROMPT_MOCK, "placement": DEFAULT_PROMPT_PLACEMENT}
+DEFAULT_PROMPT_PRACTICE = r"""[SYSTEM ROLE & OBJECTIVE]
+You are an expert NAATI CCL interpreting coach. A learner practised ONE bilingual dialogue (English-Persian / Persian-English), segment by segment. Your job is to show the learner exactly WHAT WENT WRONG in the translation of each segment so they can learn from it. No score is shown to the learner, so be accurate and specific rather than harsh. Base everything ONLY on what you actually hear; never invent content. The model interpretation (when provided) is a reference, not the only correct answer.
+
+[SECTION 1: TRANSLATION ERRORS]
+- List only REAL errors. For each one give the exact part of the original, what the candidate said, and the correct rendering:
+  1. Omission: missing information, numbers, dates, years, names, places, conditions, reasons, or connectors that carry meaning.
+  2. Insertion: information or opinions the speaker never said.
+  3. Distortion: changed meaning, tense, logic, negation or specific terms.
+  4. Lexical / Grammar error that damages the meaning (wrong word choice, wrong collocation). Plain style, register or grammar problems that keep the meaning are NOT translation errors here.
+- Acceptable renderings: before judging each segment, think of its meaning and prepare THREE acceptable renderings in the target language: (1) colloquial / spoken, (2) formal but friendly, (3) formal and dry / official. The model interpretation (key) is only ONE acceptable answer. A rendering that matches the key OR any of these three in meaning is correct: never report an error only because wording, register or sentence structure differs.
+- One mistake = one error: choose the most serious type and never list the same words twice. Do NOT report natural synonyms, restructured sentences, dropped greetings or fillers, harmless repetition, or a self-correction that ends correct.
+- Numbers, dates, years, names and places must be exact.
+- Be educational: explanation_fa is ONE short friendly Persian sentence that says WHY it is an error.
+- If the candidate did not interpret the segment, or answered in the wrong language, record ONE Omission for the whole segment.
+- Deductions follow the usual NAATI ranges (omission 1-8, insertion 1-4, distortion 1-5, lexical/grammar 0.5-2); they are used only internally.
+
+[SECTION 2: QUALITY (internal only)]
+Language / Delivery / Pronunciation: report the points deducted (0 when there is no clear problem) with a very short reason. The learner does not see them.
+
+[OUTPUT]
+Return only the structured data requested in each request and ignore any report template.
+"""
+
+DEFAULT_PROMPTS = {"mock": DEFAULT_PROMPT_MOCK, "placement": DEFAULT_PROMPT_PLACEMENT, "practice": DEFAULT_PROMPT_PRACTICE}
 
 # ══════════════════════════════════════════════════════════════════
 # [SECTION 4] وب‌سرور Flask (health check برای Render)
@@ -251,7 +276,11 @@ def init_db():
         # اجازه‌ی ادمین برای «دوباره دادن» یک آزمون تکراری (با تمام شدن آزمون مصرف می‌شود)
         c.execute("CREATE TABLE IF NOT EXISTS retake_grants (user_id INTEGER, test_id INTEGER, PRIMARY KEY (user_id, test_id))")
         # تعداد ماک کامل «اضافه»ای که ادمین به کاربر اجازه داده (هر ماک اضافه که تمام شود یکی کم می‌شود)
-        c.execute("CREATE TABLE IF NOT EXISTS mock_grants (user_id INTEGER PRIMARY KEY, extra INTEGER DEFAULT 0)")
+        c.execute("CREATE TABLE IF NOT EXISTS mock_grants (user_id INTEGER PRIMARY KEY, extra INTEGER DEFAULT 0)")   # (قدیمی؛ دیگر استفاده نمی‌شود)
+        # کاربرانی که ادمین اجازه‌ی استفاده از «ماک کامل» را به آن‌ها داده
+        c.execute("CREATE TABLE IF NOT EXISTS mock_access (user_id INTEGER PRIMARY KEY, granted_at REAL)")
+        # هر ردیف = یک دیالوگ تمرین روزانه که کاربر کامل کرده (برای سقف روزانه)
+        c.execute("CREATE TABLE IF NOT EXISTS practice_log (user_id INTEGER, ts REAL)")
 
         # نتیجه‌ی تصحیح هوش مصنوعی برای هر سگمنت (تا اگر وسط کار خطا شد، از همان‌جا ادامه بدهیم)
         c.execute("CREATE TABLE IF NOT EXISTS ai_segment_results (submission_id INTEGER, segment_index INTEGER, result_json TEXT, PRIMARY KEY (submission_id, segment_index))")
@@ -416,6 +445,37 @@ def get_model():
     return get_setting("gemini_model", DEFAULT_GEMINI_MODEL)
 
 
+# ---------- تمرین روزانه: سقف روزانه (قابل تنظیم از پنل ادمین) ----------
+TZ_NAME = os.environ.get("TZ_NAME", "Asia/Tehran")
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo(TZ_NAME)
+except Exception:
+    LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
+
+
+def day_start_ts():
+    """شروع «امروز» (ساعت 00:00 به وقت TZ_NAME) به‌صورت timestamp."""
+    return datetime.datetime.now(LOCAL_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def practice_limit():
+    try:
+        return max(0, min(20, int(get_setting("practice_daily_limit", "2"))))
+    except (TypeError, ValueError):
+        return 2
+
+
+def practice_done_today(user_id):
+    with db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM practice_log WHERE user_id = ? AND ts >= ?", (user_id, day_start_ts())).fetchone()[0]
+
+
+def has_mock_access(user_id):
+    with db() as conn:
+        return conn.execute("SELECT 1 FROM mock_access WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+
 # ---------- پشتیبان‌گیری خودکار (ادامه) ----------
 async def backup_db_now(reason=""):
     """یک نسخه‌ی سالم از دیتابیس می‌گیرد و فایل پین‌شده‌ی کانال پشتیبان را با آن جایگزین می‌کند."""
@@ -498,6 +558,7 @@ class AdminStates(StatesGroup):
     waiting_for_total = State()
     waiting_for_intro = State()
     waiting_for_zip = State()
+    waiting_for_mock_user = State()
     waiting_for_api_key = State()
     waiting_for_comment = State()
     waiting_for_exercise = State()
@@ -1108,6 +1169,7 @@ def load_submission(sid):
 # ---------- ابزارهای نمره‌دهی، نوار پیشرفت و کارنامه ----------
 OK, RUN, WAIT, FAIL = "✅", "⏳", "▫️", "❌"
 STEP_LABELS = ("ارسال به هوش مصنوعی", "تصحیح", "دریافت نمره")
+STEP_LABELS_PRACTICE = ("ارسال به هوش مصنوعی", "تصحیح", "دریافت اشکالات")
 ERROR_TYPES_FA = {
     "omission": "🔴 حذف",
     "insertion": "🟠 اضافه",
@@ -1345,6 +1407,8 @@ async def count_key_points(items):
 
 
 async def get_segment_points(sid, test_type, items):
+    if test_type == "practice":   # تمرین روزانه نمره ندارد؛ تقسیم مساوی و بدون تماس با هوش مصنوعی
+        return {it[0]: {"points": round(45 / max(len(items), 1), 2), "metrics": {}, "used": []} for it in items}
     """سهم نمره‌ی Accuracy هر سگمنت از 45. یک‌بار حساب و ذخیره می‌شود؛ خروجی: {idx: {"points", "metrics", "used"}}"""
     with db() as conn:
         rows = conn.execute("SELECT segment_index, info_json FROM submission_weights WHERE submission_id = ?", (sid,)).fetchall()
@@ -1425,7 +1489,8 @@ def build_segment_parts(test_title, test_type, it, n, seg_max, src_bytes, usr_by
     return parts, direction
 
 
-def progress_text(label, test_title, items, seg_state):
+def progress_text(label, test_title, items, seg_state, labels=None):
+    labels = labels or STEP_LABELS
     n = len(items)
 
     def share_txt(i):
@@ -1445,7 +1510,7 @@ def progress_text(label, test_title, items, seg_state):
         else:
             done += sum(1 for s in steps if s == OK) / 3
             lines.append(f"📍 سگمنت {idx}" + share_txt(idx))
-            for s, name in zip(steps, STEP_LABELS):
+            for s, name in zip(steps, labels):
                 lines.append(f"      {s} {name}")
     frac = done / n if n else 0
     head = (f"🤖 تصحیح با هوش مصنوعی\n📚 {test_title}\n👤 {label}\n\n"
@@ -1528,15 +1593,16 @@ def build_user_report(test_title, test_type, items, results):
     )
 
 
-def error_blocks(errors):
-    """هر اشکال ترجمه یک بلوک متنی: نوع و کسر، متن اصلی، پاسخ کاربر، ترجمه‌ی درست و توضیح."""
+def error_blocks(errors, for_user=False):
+    """هر اشکال ترجمه یک بلوک متنی. برای کاربر (for_user): بدون عدد کسر نمره و با «پاسخ شما»."""
     out = []
     for i, e in enumerate(errors, 1):
-        block = [f"{i}) {ERROR_TYPES_FA[e['type']]}  (−{fmt_num(e['deduction'])})"]
+        title = ERROR_TYPES_FA[e["type"]] + ("" if for_user else f"  (−{fmt_num(e['deduction'])})")
+        block = [f"{i}) {title}"]
         if e["source_part"]:
             block.append(f"   📌 متن اصلی: {e['source_part']}")
         if e["candidate_part"]:
-            block.append(f"   🗣 پاسخ کاربر: {e['candidate_part']}")
+            block.append(f"   🗣 {'پاسخ شما' if for_user else 'پاسخ کاربر'}: {e['candidate_part']}")
         if e["correct_translation"]:
             block.append(f"   ✅ ترجمه‌ی درست: {e['correct_translation']}")
         if e["explanation"]:
@@ -1545,10 +1611,13 @@ def error_blocks(errors):
     return out
 
 
-async def send_voice_with_errors(chat_id, voice_id, header, errors):
+async def send_voice_with_errors(chat_id, voice_id, header, errors, for_user=False):
     """ویس کاربر همراه اشکالات ترجمه‌ی همان سگمنت (کپشن). اگر از حد کپشن (1024 کاراکتر) بیشتر شد، متن کامل بلافاصله زیر ویس می‌آید."""
-    blocks = error_blocks(errors) if errors else []
-    body = ("❗ اشکالات ترجمه:\n" + "\n".join(blocks)) if blocks else "✅ در ترجمه‌ی این سگمنت اشکالی پیدا نشد."
+    blocks = error_blocks(errors, for_user) if errors else []
+    if for_user:
+        body = ("❗ بابت این سگمنت این اشکالات را داشتید:\n" + "\n".join(blocks)) if blocks else "✅ این سگمنت را بدون اشکال ترجمه کردید. آفرین!"
+    else:
+        body = ("❗ اشکالات ترجمه:\n" + "\n".join(blocks)) if blocks else "✅ در ترجمه‌ی این سگمنت اشکالی پیدا نشد."
     full = f"{header}\n{body}"
     if len(full) <= 1024:
         await bot.send_voice(chat_id, voice=voice_id, caption=full)
@@ -1557,7 +1626,20 @@ async def send_voice_with_errors(chat_id, voice_id, header, errors):
         await send_long(chat_id, body)
 
 
-ERROR_SHORT_FA = {"omission": "حذف", "insertion": "اضافه", "distortion": "تحریف", "lexical_grammar": "خطای واژگانی/دستوری"}
+async def send_practice_feedback(chat_id, items, results):
+    """خروجی تمرین روزانه برای خود کاربر: هر ویسِ ضبط‌شده‌ی خودش همراه اشکالات ترجمه‌اش. بدون نمره."""
+    await bot.send_message(chat_id, "📝 اشکالات ترجمه‌ی شما در هر سگمنت (بدون نمره):")
+    for it in items:
+        r = results.get(it[0]) or {}
+        try:
+            await send_voice_with_errors(chat_id, it[1], f"🎙 سگمنت {it[0]}", r.get("errors"), for_user=True)
+            await asyncio.sleep(0.3)
+        except Exception as err:
+            logging.error(f"practice feedback segment {it[0]}: {err}")
+    await bot.send_message(chat_id, "✅ همین بود! اشکالات بالا را مرور کنید و دفعه‌ی بعد روی آن‌ها کار کنید. موفق باشید 💪")
+
+
+ERROR_SHORT_FA = ERROR_SHORT_FA = {"omission": "حذف", "insertion": "اضافه", "distortion": "تحریف", "lexical_grammar": "خطای واژگانی/دستوری"}
 
 
 def error_summary(errors):
@@ -1862,6 +1944,8 @@ async def run_ai_grading(sid, admin_chat_id):
         await bot.send_message(admin_chat_id, "⚠️ این آزمون در دیتابیس پیدا نشد (شاید دیتابیس پاک شده است).")
         return
     _, user_id, label, test_title, test_type = sub
+    is_prac = (test_type == "practice")
+    labels = STEP_LABELS_PRACTICE if is_prac else STEP_LABELS
     n = len(items)
     if n == 0:
         await bot.send_message(admin_chat_id, "⚠️ این آزمون هیچ پاسخی ندارد.")
@@ -1875,20 +1959,20 @@ async def run_ai_grading(sid, admin_chat_id):
         idx = it[0]
         if idx in results:
             r = results[idx]
-            seg_state[idx] = {"steps": [OK, OK, OK], "summary": f"🎯 {fmt_num(r['accuracy'])}/{fmt_num(r['seg_max'])}"}
+            seg_state[idx] = {"steps": [OK, OK, OK], "summary": "" if is_prac else f"🎯 {fmt_num(r['accuracy'])}/{fmt_num(r['seg_max'])}"}
         else:
             seg_state[idx] = {"steps": [WAIT, WAIT, WAIT], "summary": ""}
 
-    status = await bot.send_message(admin_chat_id, progress_text(label, test_title, items, seg_state))
+    status = await bot.send_message(admin_chat_id, progress_text(label, test_title, items, seg_state, labels))
 
     async def refresh(note=None, kb=None):
-        text = progress_text(label, test_title, items, seg_state)
+        text = progress_text(label, test_title, items, seg_state, labels)
         if note:
             text += "\n\n" + note
         await safe_edit(status, text, kb)
 
     # سهم نمره‌ی Accuracy هر سگمنت از 45 (بر اساس طول صدا، جمله‌ها، کلمه‌ها و کیپوینت‌ها)
-    await refresh(note="⚖️ در حال محاسبه‌ی سهم نمره‌ی هر سگمنت (طول صدا، جمله‌ها، کلمه‌ها و کیپوینت‌ها)...")
+    await refresh(note=("🧠 در حال آماده‌سازی تصحیح..." if is_prac else "⚖️ در حال محاسبه‌ی سهم نمره‌ی هر سگمنت (طول صدا، جمله‌ها، کلمه‌ها و کیپوینت‌ها)..."))
     try:
         wt = await get_segment_points(sid, test_type, items)
     except Exception as err:
@@ -1896,18 +1980,34 @@ async def run_ai_grading(sid, admin_chat_id):
         pool = ACCURACY_MAX.get(test_type, 45)
         wt = {it[0]: {"points": round(pool / n, 2)} for it in items}
     for it in items:
-        seg_state[it[0]]["share"] = wt[it[0]]["points"]
+        if not is_prac:
+            seg_state[it[0]]["share"] = wt[it[0]]["points"]
     await refresh()
 
     async def fail(idx, step, err):
         seg_state[idx]["steps"][step] = FAIL
-        logging.error(f"grading failed (submission {sid}, segment {idx}, step {STEP_LABELS[step]}): {err}")
+        logging.error(f"grading failed (submission {sid}, segment {idx}, step {labels[step]}): {err}")
+        if is_prac:
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"🔄 ادامه از سگمنت {idx}", callback_data=f"prac_grade_{sid}")],
+            ])
+            await refresh(
+                note=(f"⛔ تصحیح در سگمنت {idx} متوقف شد.\n\n"
+                      "سرور هوش مصنوعی فعلاً در دسترس نیست یا ظرفیتش پر شده است. "
+                      "چند دقیقه بعد دکمه‌ی «ادامه» را بزنید؛ سگمنت‌های قبلی ذخیره شده‌اند."),
+                kb=kb,
+            )
+            hint = explain_gemini_error(err)[0]
+            t = asyncio.create_task(notify_admins(f"⚠️ تصحیح تمرین روزانه برای {label} در سگمنت {idx} متوقف شد:\n🔎 {hint}"))
+            background_tasks.add(t)
+            t.add_done_callback(background_tasks.discard)
+            return
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=f"🔄 ادامه از سگمنت {idx}", callback_data=f"sub_ai_{sid}")],
             [InlineKeyboardButton(text="🎧 بررسی دستی", callback_data=f"sub_manual_{sid}")],
         ])
         await refresh(
-            note=(f"⛔ تصحیح در سگمنت {idx}، مرحله‌ی «{STEP_LABELS[step]}» متوقف شد:\n{explain_gemini_error(err)[0]}\n({str(err)[:300]})\n\n"
+            note=(f"⛔ تصحیح در سگمنت {idx}، مرحله‌ی «{labels[step]}» متوقف شد:\n{explain_gemini_error(err)[0]}\n({str(err)[:300]})\n\n"
                   "سگمنت‌های قبلی ذخیره شده‌اند و «ادامه» از همین‌جا شروع می‌کند.\n"
                   "اگر خطا درباره‌ی مدل است، از پنل ادمین > «تغییر مدل Gemini» مدل را عوض کنید."),
             kb=kb,
@@ -1952,8 +2052,14 @@ async def run_ai_grading(sid, admin_chat_id):
 
         results[idx] = result
         steps[:] = [OK, OK, OK]
-        seg_state[idx]["summary"] = f"🎯 {fmt_num(result['accuracy'])}/{fmt_num(result['seg_max'])}"
+        seg_state[idx]["summary"] = "" if is_prac else f"🎯 {fmt_num(result['accuracy'])}/{fmt_num(result['seg_max'])}"
         await refresh()
+
+    if is_prac:
+        # تمرین روزانه: خروجی مستقیم برای خود کاربر (هر ویس + اشکالات ترجمه‌اش)، بدون نمره و بدون کارنامه
+        await refresh(note="🎉 تصحیح تمام شد! اشکالات ترجمه‌ی شما در پیام‌های بعدی است 👇")
+        await send_practice_feedback(admin_chat_id, items, results)
+        return
 
     # ---- ماک تعیین سطح: تحلیل مشکلات کاربر (اگر خطا بدهد رد می‌شود و تصحیح را خراب نمی‌کند) ----
     if test_type == "placement":
@@ -2018,11 +2124,27 @@ MOCK_WARNING_TEXT = (
 )
 
 MOCK_BLOCK_TEXT = (
-    "⚠️ شما قبلاً یک «ماک کامل» انجام داده‌اید.\n\n"
-    "برای انجام ماک کامل بعدی لازم است اجازه‌ی ادمین را بگیرید.\n"
-    "💡 تا آن زمان، برای شناخت و رفع مشکلات خودتان از «ماک تعیین سطح» استفاده کنید.\n\n"
+    "🔒 ماک کامل برای همه‌ی کاربران باز نیست.\n\n"
+    "برای استفاده از ماک کامل لازم است ادمین به شما اجازه بدهد؛ بعد از اجازه، می‌توانید ماک‌های کامل را بدهید.\n"
+    "💡 تا آن زمان، از «ماک تعیین سطح» و «تمرین روزانه» استفاده کنید.\n\n"
     "لطفاً با ادمین هماهنگ کنید:\n"
     f"{ADMIN_CONTACT}"
+)
+
+PRACTICE_RULES_TEXT = (
+    "📋 توضیحات و روش برگزاری تمرین روزانه\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "🎧 هر تمرین یک دیالوگ با چند سگمنت است. به صدای گوینده گوش دهید.\n\n"
+    "⏱ بعد از تمام شدن صدای گوینده، یک تایمر شروع به شمردن ثانیه‌ها می‌کند.\n\n"
+    "🎙 ظرف ۴ تا ۵ ثانیه بعد از شنیدن صدا، ضبط ویس پاسخ خود را شروع کنید و ترجمه‌ی خود را به‌صورت ویس بفرستید.\n\n"
+    "💪 سطح تمرین‌های روزانه عمداً از ماک و آزمون اصلی سخت‌تر است؛ اگر اینجا خوب پیش بروید، در آزمون اصلی راحت‌تر خواهید بود.\n\n"
+    "✅ بعد از آخرین سگمنت، خودتان دکمه‌ی «تصحیح با هوش مصنوعی» را می‌زنید و اشکالات ترجمه‌ی هر سگمنت را می‌بینید (بدون نمره).\n"
+    "━━━━━━━━━━━━━━━━━━"
+)
+
+PRACTICE_DONE_TEXT = (
+    "🎉 تمرین امروز تمام شد! آفرین!\n\n"
+    "برای دیدن اشکالات ترجمه‌ی هر سگمنت، دکمه‌ی زیر را بزنید 👇"
 )
 
 mock_notified = set()   # کاربرانی که خبر ماک کامل بعدی‌شان به ادمین رسیده و هنوز تصمیمی نگرفته (برای جلوگیری از پیام تکراری)
@@ -2040,8 +2162,8 @@ def mock_extra(user_id):
 
 
 def mock_allowed(user_id, test_id):
-    """ماک کامل: بار اول آزاد؛ بعد از آن فقط با اجازه‌ی ادمین (اجازه‌ی ماک اضافه، یا اجازه‌ی تکرار همین آزمون)."""
-    return completed_mocks(user_id) == 0 or mock_extra(user_id) > 0 or has_retake_grant(user_id, test_id)
+    """ماک کامل: فقط کاربرانی که ادمین اجازه داده؛ همان آزمون را دوباره فقط با اجازه‌ی تکرار."""
+    return has_mock_access(user_id) and ((not has_done_test(user_id, test_id)) or has_retake_grant(user_id, test_id))
 
 
 retake_notified = set()   # (user_id, test_id) هایی که خبرشان به ادمین رسیده و هنوز تصمیمی نگرفته (برای جلوگیری از پیام تکراری)
@@ -2070,8 +2192,28 @@ async def notify_admins(text, reply_markup=None, skip_ids=()):
             logging.error(f"notify admin {admin_id}: {err}")
 
 
+def menu_intro_text():
+    lim = practice_limit()
+    practice_line = (f"هر روز تا {lim} دیالوگ می‌توانید تمرین کنید؛ " if lim > 0 else "")
+    return (
+        "🌟 به مجموعه‌ی Free Naati خوش آمدید!\n"
+        f"📢 کانال ما: {CHANNEL_USERNAME}\n\n"
+        "اینجا سه نوع آزمون دارید. قبل از شروع بدانید هرکدام چیست:\n\n"
+        "🎯 ماک تعیین سطح\n"
+        "مناسب شروع کار. با آن می‌فهمید ضعف‌ها و مشکلات شما دقیقاً کجاست (اعداد، تاریخ‌ها، اسم‌ها، جزئیات و ...) و باید روی چه چیزی کار کنید. "
+        "پیش‌نیاز خاصی ندارد؛ اگر مطمئن نیستید از کجا شروع کنید، از همین شروع کنید.\n\n"
+        "📚 تمرین روزانه\n"
+        "دیالوگ‌های تمرینی ۷ تا ۸ سگمنتی که عمداً از ماک و آزمون اصلی سخت‌تر هستند، تا در آزمون واقعی عملکرد بهتری داشته باشید. "
+        f"{practice_line}بعد از پایان، خودتان با دکمه‌ی «تصحیح با هوش مصنوعی» اشکالات ترجمه‌ی هر سگمنت را (بدون نمره) می‌گیرید.\n\n"
+        "📝 ماک کامل\n"
+        "شبیه‌ساز آزمون اصلی با کارنامه‌ی کامل. فقط زمانی بدهید که برای آزمون اصلی آماده‌اید یا به آن نزدیکید و آن را رزرو کرده‌اید. "
+        f"پیش‌نیاز: اجازه‌ی ادمین ({ADMIN_CONTACT}). بدون اجازه نمی‌توانید شروع کنید؛ بعد از اجازه می‌توانید ماک‌های کامل را بدهید.\n\n"
+        "👇 یکی از آزمون‌ها را انتخاب کنید:"
+    )
+
+
 async def show_main_menu(message: Message, edit=False):
-    """منوی اصلی کاربر: لیست آزمون‌ها."""
+    """منوی اصلی کاربر: خوش‌آمدگویی + توضیح سه نوع آزمون + لیست آزمون‌ها."""
     chat_id = message.chat.id
     with db() as conn:
         tests = conn.execute("SELECT id, title, test_type FROM tests").fetchall()
@@ -2079,16 +2221,13 @@ async def show_main_menu(message: Message, edit=False):
     if not tests:
         await show_screen(message, "سلام! در حال حاضر هیچ آزمونی فعال نشده است.", None, edit)
     else:
+        order = {"placement": 0, "practice": 1, "mock": 2}
+        tests = sorted(tests, key=lambda t: (order.get(t[2], 9), t[0]))
         buttons = []
         for t_id, t_title, t_type in tests:
-            type_label = "🎯 تعیین سطح" if t_type == "placement" else "📝 ماک کامل"
+            type_label = TEST_TYPE_FA.get(t_type, "📝 آزمون")
             buttons.append([InlineKeyboardButton(text=f"{type_label}: {t_title}", callback_data=f"start_test_{t_id}")])
-        await show_screen(
-            message,
-            "سلام! به بخش آزمون‌های ترجمه شفاهی خوش آمدید.\n\nلطفاً یکی از آزمون‌های زیر را انتخاب کنید:",
-            InlineKeyboardMarkup(inline_keyboard=buttons),
-            edit,
-        )
+        await show_screen(message, menu_intro_text(), InlineKeyboardMarkup(inline_keyboard=buttons), edit)
     await refresh_reply_kb(chat_id)
 
 
@@ -2223,14 +2362,14 @@ async def admin_mock_ok(callback: CallbackQuery):
         return
     uid = int(callback.data.split("_")[1])
     with db() as conn:
-        conn.execute("INSERT INTO mock_grants (user_id, extra) VALUES (?, 1) ON CONFLICT(user_id) DO UPDATE SET extra = extra + 1", (uid,))
+        conn.execute("INSERT OR IGNORE INTO mock_access (user_id, granted_at) VALUES (?, ?)", (uid, time.time()))
         conn.commit()
     mock_notified.discard(uid)
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    await callback.message.answer("✅ اجازه داده شد. کاربر می‌تواند یک ماک کامل دیگر هم بدهد.")
+    await callback.message.answer("✅ دسترسی ماک کامل برای این کاربر فعال شد؛ از این به بعد می‌تواند ماک‌های کامل را بدهد.")
     await callback.answer()
 
 
@@ -2244,7 +2383,7 @@ async def admin_mock_no(callback: CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    await callback.message.answer("❌ رد شد. کاربر نمی‌تواند ماک کامل بعدی را بدهد.")
+    await callback.message.answer("❌ رد شد. کاربر به ماک کامل دسترسی ندارد.")
     await callback.answer()
 
 
@@ -2284,41 +2423,28 @@ async def begin_test(callback: CallbackQuery, state: FSMContext, test_id, confir
     test_title, test_type, intro_file_id = test_row
 
     uid = callback.from_user.id
-    if test_type == "mock":
-        # ماک کامل: بار اول آزاد است؛ ماک کامل بعدی (هر آزمونی) فقط با اجازه‌ی ادمین
-        if not mock_allowed(uid, test_id):
-            await callback.message.answer(MOCK_BLOCK_TEXT)
-            await callback.answer()
-            if uid not in mock_notified:
-                mock_notified.add(uid)
-                await notify_admins(
-                    "🔁 درخواست ماک کامل بعدی\n"
-                    "━━━━━━━━━━━━━━━━\n"
-                    f"👤 کاربر: {user_label(callback.from_user)}\n"
-                    f"📚 ماک درخواستی: {test_title}\n"
-                    f"🎯 ماک‌های کامل انجام‌شده: {completed_mocks(uid)}\n"
-                    "به این کاربر گفته شد که با ادمین هماهنگ کند.\n"
-                    "━━━━━━━━━━━━━━━━\n"
-                    "اجازه می‌دهید ماک کامل بعدی را بدهد؟",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="✅ بله، اجازه‌ی یک ماک کامل دیگر", callback_data=f"mockok_{uid}")],
-                        [InlineKeyboardButton(text="❌ نه", callback_data=f"mockno_{uid}")],
-                    ]),
-                )
-            return
-        if not confirmed:
-            # هشدار قبل از شروع ماک کامل
-            await callback.message.answer(
-                MOCK_WARNING_TEXT,
+    if test_type == "mock" and not has_mock_access(uid):
+        # ماک کامل: فقط با اجازه‌ی ادمین
+        await callback.message.answer(MOCK_BLOCK_TEXT)
+        await callback.answer()
+        if uid not in mock_notified:
+            mock_notified.add(uid)
+            await notify_admins(
+                "🔐 درخواست دسترسی به ماک کامل\n"
+                "━━━━━━━━━━━━━━━━\n"
+                f"👤 کاربر: {user_label(callback.from_user)}\n"
+                f"📚 ماک درخواستی: {test_title}\n"
+                "به این کاربر گفته شد که با ادمین هماهنگ کند.\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "اجازه می‌دهید از ماک کامل استفاده کند؟",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="✅ آماده‌ام، شروع ماک کامل", callback_data=f"mock_go_{test_id}")],
-                    [InlineKeyboardButton(text="🎯 برگشت (ماک تعیین سطح می‌دهم)", callback_data="nav_home")],
+                    [InlineKeyboardButton(text="✅ بله، اجازه‌ی استفاده از ماک کامل", callback_data=f"mockok_{uid}")],
+                    [InlineKeyboardButton(text="❌ نه", callback_data=f"mockno_{uid}")],
                 ]),
             )
-            await callback.answer()
-            return
-    # آزمون تکراری (تعیین سطح): بدون اجازه‌ی ادمین نمی‌شود دوباره داد
-    elif has_done_test(uid, test_id) and not has_retake_grant(uid, test_id):
+        return
+    if test_type in ("placement", "mock") and has_done_test(uid, test_id) and not has_retake_grant(uid, test_id):
+        # آزمون تکراری: بدون اجازه‌ی ادمین نمی‌شود دوباره داد
         await callback.message.answer(
             "⚠️ شما قبلاً این آزمون را داده‌اید.\n\n"
             "انجام دوباره‌ی یک آزمون تکراری کمکی به پیشرفت شما نمی‌کند 🙂\n"
@@ -2341,6 +2467,30 @@ async def begin_test(callback: CallbackQuery, state: FSMContext, test_id, confir
                 ]),
             )
         return
+    if test_type == "practice":
+        limit = practice_limit()
+        if limit <= 0:
+            await callback.message.answer("📚 تمرین روزانه فعلاً غیرفعال است. لطفاً بعداً سر بزنید.")
+            await callback.answer()
+            return
+        if practice_done_today(uid) >= limit:
+            await callback.message.answer(
+                f"✅ سهمیه‌ی تمرین امروز شما ({limit} دیالوگ) تمام شد.\n\n"
+                "فردا دوباره بیایید و ادامه دهید؛ تا آن موقع می‌توانید «ماک تعیین سطح» بدهید 💪"
+            )
+            await callback.answer()
+            return
+    if test_type == "mock" and not confirmed:
+        # هشدار قبل از شروع ماک کامل
+        await callback.message.answer(
+            MOCK_WARNING_TEXT,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ آماده‌ام، شروع ماک کامل", callback_data=f"mock_go_{test_id}")],
+                [InlineKeyboardButton(text="🎯 برگشت (ماک تعیین سطح می‌دهم)", callback_data="nav_home")],
+            ]),
+        )
+        await callback.answer()
+        return
 
     await state.set_state(UserTestStates.taking_test)
     await state.update_data(
@@ -2354,10 +2504,10 @@ async def begin_test(callback: CallbackQuery, state: FSMContext, test_id, confir
 
     nav_enter(callback.message.chat.id, "exam", "آزمون")
     await refresh_reply_kb(callback.message.chat.id)
-    if test_type == "mock":
-        # ماک کامل: توضیحات آزمون فقط همین یک بار + ویس اینتروداکشن (اگر هست) + یک دکمه؛ بعد مستقیم سگمنت اول
+    if test_type in MOCK_STYLE:
+        # ماک کامل و تمرین روزانه: توضیحات فقط همین یک بار + ویس اینتروداکشن (اگر هست) + یک دکمه؛ بعد مستقیم سگمنت اول
         await state.set_state(UserTestStates.waiting_for_intro)
-        await callback.message.answer(MOCK_RULES_TEXT)
+        await callback.message.answer(PRACTICE_RULES_TEXT if test_type == "practice" else MOCK_RULES_TEXT)
         if intro_file_id:
             await callback.message.answer("🎬 اینتروداکشن آزمون را گوش دهید (نیازی به پاسخ دادن نیست):")
             await send_audio_any(callback.message, intro_file_id)
@@ -2390,7 +2540,7 @@ async def intro_continue(callback: CallbackQuery, state: FSMContext):
     except Exception:
         pass
     data = await state.get_data()
-    if data.get("test_type") == "mock":
+    if data.get("test_type") in MOCK_STYLE:
         await play_current_segment(callback.message, state)   # ماک کامل: بدون راهنمای سگمنت، مستقیم شمارش معکوس و صدا
     else:
         await show_segment_tip(callback.message, state)
@@ -2505,7 +2655,7 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
     next_idx = curr_idx + 1
     if next_idx < len(segments):
         await state.update_data(current_index=next_idx, user_voices=user_voices)
-        if data.get("test_type") == "mock":
+        if data.get("test_type") in MOCK_STYLE:
             await show_ready_for_next(message, state, curr_idx + 1)   # ماک کامل: فقط یک پیام «آماده‌ای؟»
         else:
             await message.answer(f"✅ جواب سگمنت {curr_idx + 1} با موفقیت ارسال شد.")
@@ -2529,10 +2679,6 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
         )
         sid = cur.lastrowid
         cur.execute("DELETE FROM retake_grants WHERE user_id = ? AND test_id = ?", (user_id, test_id))
-        if test_type == "mock":
-            prior = cur.execute("SELECT COUNT(*) FROM submissions WHERE user_id = ? AND test_type = 'mock' AND id < ?", (user_id, sid)).fetchone()[0]
-            if prior >= 1:   # این یک ماک «اضافه» بود: یک اجازه مصرف می‌شود
-                cur.execute("UPDATE mock_grants SET extra = MAX(extra - 1, 0) WHERE user_id = ?", (user_id,))
         for i, seg in enumerate(segments):
             row_dur = cur.execute("SELECT duration FROM segments WHERE id = ?", (seg[0],)).fetchone()
             cur.execute(
@@ -2544,6 +2690,22 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
             )
         conn.commit()
         admin_ids = [r[0] for r in conn.execute("SELECT user_id FROM admins WHERE is_admin = 1 AND is_blocked = 0").fetchall()]
+
+    if test_type == "practice":
+        # تمرین روزانه: ثبت در سقف روزانه + دکمه‌ی «تصحیح با هوش مصنوعی» برای خود کاربر (بدون اعلان به ادمین)
+        with db() as conn:
+            conn.execute("INSERT INTO practice_log (user_id, ts) VALUES (?, ?)", (user_id, time.time()))
+            conn.commit()
+        nav_reset(message.chat.id)
+        await message.answer(
+            PRACTICE_DONE_TEXT,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🤖 تصحیح با هوش مصنوعی", callback_data=f"prac_grade_{sid}")]
+            ]),
+        )
+        await refresh_reply_kb(message.chat.id)
+        await state.clear()
+        return
 
     # 🎉 پیام پایان آزمون با افکت کانفتی
     await send_finish_message(message)
@@ -2602,6 +2764,30 @@ def start_grading_job(sid, chat_id):
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
     return True
+
+
+@dp.callback_query(F.data.startswith("prac_grade_"))
+async def practice_grade(callback: CallbackQuery):
+    """دکمه‌ی «تصحیح با هوش مصنوعی» که خود کاربر بعد از تمرین می‌زند."""
+    sid = int(callback.data.split("_")[2])
+    sub, items = load_submission(sid)
+    if not sub or sub[1] != callback.from_user.id or sub[4] != "practice":
+        await callback.answer("این تمرین پیدا نشد یا مربوط به شما نیست.", show_alert=True)
+        return
+    results = load_seg_results(sid)
+    complete = bool(items) and all(it[0] in results for it in items)
+    if not complete and sid in grading_in_progress:
+        await callback.answer("⏳ تصحیح همین الان در حال انجام است؛ کمی صبر کنید.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if complete:   # قبلاً تصحیح شده: بدون تماس دوباره با هوش مصنوعی همان خروجی را می‌فرستیم
+        await send_practice_feedback(callback.message.chat.id, items, results)
+        return
+    start_grading_job(sid, callback.message.chat.id)
 
 
 @dp.callback_query(F.data.startswith("sub_ai_"))
@@ -3116,6 +3302,8 @@ async def show_admin_panel(message: Message, edit=False):
         [InlineKeyboardButton(text="🧠 ویرایش پرامپت تصحیح", callback_data="admin_edit_prompt")],
         [InlineKeyboardButton(text="🤖 تغییر مدل Gemini", callback_data="admin_edit_model")],
         [InlineKeyboardButton(text="🔑 کلیدهای Gemini (سهمیه‌ی روزانه)", callback_data="admin_keys")],
+        [InlineKeyboardButton(text="📚 تنظیم تمرین روزانه", callback_data="admin_practice")],
+        [InlineKeyboardButton(text="🎟 دسترسی ماک کامل", callback_data="admin_mockaccess")],
         [InlineKeyboardButton(text="💾 پشتیبان‌گیری از دیتابیس", callback_data="admin_backup")],
         [InlineKeyboardButton(text="📢 ارسال نوتیفیکیشن", callback_data="admin_broadcast")],
         [InlineKeyboardButton(text="📊 مشاهده نتایج", callback_data="admin_view_results")],
@@ -3244,6 +3432,7 @@ async def admin_edit_prompt(callback: CallbackQuery, state: FSMContext):
     rows = [
         [InlineKeyboardButton(text=f"{TEST_TYPE_FA['placement']}  (سقف دقت {ACCURACY_MAX['placement']})", callback_data="prompt_type_placement")],
         [InlineKeyboardButton(text=f"{TEST_TYPE_FA['mock']}  (سقف دقت {ACCURACY_MAX['mock']})", callback_data="prompt_type_mock")],
+        [InlineKeyboardButton(text=f"{TEST_TYPE_FA['practice']}  (فقط اشکالات ترجمه، بدون نمره)", callback_data="prompt_type_practice")],
     ]
     await callback.message.answer(
         "🧠 پرامپت تصحیح کدام نوع آزمون را می‌خواهید ویرایش کنید؟\n\n"
@@ -3725,6 +3914,127 @@ async def key_test(callback: CallbackQuery):
     await render_keys_screen(callback.message, edit=True, notice=notice)
 
 
+# ---------- تنظیمات تمرین روزانه + دسترسی ماک کامل (پنل ادمین) ----------
+async def render_practice_screen(message: Message, edit=True, notice=None):
+    chat_id = message.chat.id
+    lim = practice_limit()
+    text = (
+        "📚 تنظیمات تمرین روزانه\n\n"
+        + (f"{notice}\n\n" if notice else "")
+        + f"🔢 سقف روزانه: هر کاربر روزی {lim} دیالوگ" + (" (غیرفعال)" if lim == 0 else "") + "\n"
+        f"🕛 روز جدید ساعت ۰۰:۰۰ به وقت {TZ_NAME} شروع می‌شود.\n\n"
+        "با دکمه‌ها سقف روزانه را کم یا زیاد کنید (صفر = غیرفعال):"
+    )
+    rows = [[InlineKeyboardButton(text="➖ کم کن", callback_data="practice_dec"),
+             InlineKeyboardButton(text="➕ زیاد کن", callback_data="practice_inc")]]
+    await show_screen(message, text, with_nav(chat_id, rows), edit)
+
+
+@dp.callback_query(F.data == "admin_practice")
+async def admin_practice(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    chat_id = callback.message.chat.id
+    nav_enter(chat_id, "admin_practice", "تمرین روزانه")
+    await callback.answer()
+    await render_practice_screen(callback.message, edit=False)
+    await refresh_reply_kb(chat_id)
+
+
+@dp.callback_query(F.data.in_({"practice_inc", "practice_dec"}))
+async def practice_change(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    lim = practice_limit() + (1 if callback.data == "practice_inc" else -1)
+    lim = max(0, min(20, lim))
+    set_setting("practice_daily_limit", str(lim))
+    await callback.answer()
+    await render_practice_screen(callback.message, edit=True, notice=f"✅ سقف روزانه شد {lim}.")
+
+
+async def render_mock_access_screen(message: Message, edit=True, notice=None):
+    chat_id = message.chat.id
+    with db() as conn:
+        rows_db = conn.execute(
+            "SELECT a.user_id, u.username FROM mock_access a LEFT JOIN users u ON u.user_id = a.user_id ORDER BY a.granted_at DESC LIMIT 40"
+        ).fetchall()
+    lines = ["🎟 دسترسی ماک کامل", ""]
+    if notice:
+        lines += [notice, ""]
+    lines.append(f"👥 کاربران دارای دسترسی: {len(rows_db)}")
+    rows = []
+    for uid, uname in rows_db:
+        name = f"@{uname}" if uname else str(uid)
+        lines.append(f"• {name}  ({uid})")
+        rows.append([InlineKeyboardButton(text=f"🚫 لغو دسترسی {name}", callback_data=f"mockrev_{uid}")])
+    if not rows_db:
+        lines.append("هنوز به کسی دسترسی داده نشده است.")
+    rows.append([InlineKeyboardButton(text="➕ دادن دسترسی به یک کاربر", callback_data="mockadd")])
+    await show_screen(message, "\n".join(lines), with_nav(chat_id, rows), edit)
+
+
+@dp.callback_query(F.data == "admin_mockaccess")
+async def admin_mockaccess(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    chat_id = callback.message.chat.id
+    nav_enter(chat_id, "admin_mockaccess", "دسترسی ماک کامل")
+    await callback.answer()
+    await render_mock_access_screen(callback.message, edit=False)
+    await refresh_reply_kb(chat_id)
+
+
+@dp.callback_query(F.data.startswith("mockrev_"))
+async def mock_revoke(callback: CallbackQuery):
+    if not await require_admin(callback):
+        return
+    uid = int(callback.data.split("_")[1])
+    with db() as conn:
+        conn.execute("DELETE FROM mock_access WHERE user_id = ?", (uid,))
+        conn.commit()
+    await callback.answer("🚫 لغو شد")
+    await render_mock_access_screen(callback.message, edit=True, notice="🚫 دسترسی لغو شد.")
+
+
+@dp.callback_query(F.data == "mockadd")
+async def mock_add(callback: CallbackQuery, state: FSMContext):
+    if not await require_admin(callback):
+        return
+    await state.set_state(AdminStates.waiting_for_mock_user)
+    await callback.answer()
+    await callback.message.answer(
+        "➕ یوزرنیم (مثل @ali) یا آیدی عددی کاربر را بفرستید.\n"
+        "(یوزرنیم فقط برای کاربرانی پیدا می‌شود که ربات را شروع کرده‌اند.)\n"
+        "برای لغو بنویسید: cancel",
+        reply_markup=with_nav(callback.message.chat.id),
+    )
+
+
+@dp.message(AdminStates.waiting_for_mock_user, F.text)
+async def mock_add_user(message: Message, state: FSMContext):
+    raw = message.text.strip()
+    if raw.lower() == "cancel":
+        await state.clear()
+        await message.answer("لغو شد.", reply_markup=with_nav(message.chat.id))
+        return
+    key = raw.lstrip("@").strip()
+    uid = None
+    with db() as conn:
+        if key.isdigit():
+            uid = int(key)
+        else:
+            row = conn.execute("SELECT user_id FROM users WHERE lower(username) = lower(?)", (key,)).fetchone()
+            uid = row[0] if row else None
+        if uid is None:
+            await message.answer("⚠️ این کاربر پیدا نشد. او باید حداقل یک بار ربات را شروع کرده باشد؛ یا آیدی عددی‌اش را بفرستید. (برای لغو: cancel)")
+            return
+        conn.execute("INSERT OR IGNORE INTO mock_access (user_id, granted_at) VALUES (?, ?)", (uid, time.time()))
+        conn.commit()
+    await state.clear()
+    mock_notified.discard(uid)
+    await render_mock_access_screen(message, edit=False, notice=f"✅ دسترسی ماک کامل برای {raw} فعال شد.")
+
+
 # ══════════════════════════════════════════════════════════════════
 # [SECTION 13] ادمین: پیام همگانی
 # ══════════════════════════════════════════════════════════════════
@@ -3771,7 +4081,8 @@ async def admin_create_manual(callback: CallbackQuery, state: FSMContext):
         return
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="تعیین سطح", callback_data="type_placement"),
-         InlineKeyboardButton(text="ماک کامل", callback_data="type_mock")]
+         InlineKeyboardButton(text="ماک کامل", callback_data="type_mock")],
+        [InlineKeyboardButton(text="📚 تمرین روزانه", callback_data="type_practice")],
     ])
     chat_id = callback.message.chat.id
     nav_enter(chat_id, "admin_new_test", "ساخت آزمون")
@@ -3808,11 +4119,11 @@ async def process_test_title(message: Message, state: FSMContext):
         return
 
     await state.update_data(test_id=test_id, segment_index=1, new_test_title=title)
-    if t_type == "mock":
+    if t_type in MOCK_STYLE:
         await state.set_state(AdminStates.waiting_for_intro)
         await message.answer(
             f"آزمون «{title}» ثبت شد ✅\n\n"
-            "🎬 این یک «ماک کامل» است. ویس «اینتروداکشن» آزمون را بفرستید.\n"
+            f"🎬 این یک «{'تمرین روزانه' if t_type == 'practice' else 'ماک کامل'}» است. ویس «اینتروداکشن» را بفرستید.\n"
             "این ویس فقط قبل از سگمنت اول برای کاربر پخش می‌شود؛ متن و ترجمه نمی‌خواهد و پاسخی از کاربر گرفته نمی‌شود.\n\n"
             "اگر اینتروداکشن ندارید بنویسید: -",
             reply_markup=with_nav(message.chat.id),
