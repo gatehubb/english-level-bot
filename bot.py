@@ -2715,6 +2715,7 @@ async def play_current_segment(message: Message, state: FSMContext):
 @dp.message(UserTestStates.taking_test, F.voice)
 async def handle_user_voice_test(message: Message, state: FSMContext):
     await stop_timer(message.chat.id)   # کاربر جواب داد: تایمر متوقف و پاک می‌شود
+    await state.update_data(user_label=user_label(message.from_user))
     data = await state.get_data()
     segments = data.get("segments")
     curr_idx = data.get("current_index")
@@ -2729,9 +2730,113 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
 
     user_voices.append({"segment_index": curr_idx + 1, "voice_file_id": message.voice.file_id})
 
+    await state.update_data(user_voices=user_voices)
+
+    # تمرین روزانه: قبل از رفتن به سگمنت بعد، بررسی همان سگمنت پیشنهاد می‌شود
+    if data.get("test_type") == "practice":
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🤖 بررسی جواب با هوش مصنوعی", callback_data=f"pcheck_{curr_idx}")],
+            [InlineKeyboardButton(text="⏭ رد کردن و سگمنت بعد", callback_data=f"pskip_{curr_idx}")],
+        ])
+        await message.answer(
+            f"✅ جواب سگمنت {curr_idx + 1} ضبط شد.\n\n"
+            "می‌خوای همین الان اشکالات ترجمه‌ات رو ببینی، یا بری سراغ سگمنت بعد؟",
+            reply_markup=kb,
+        )
+        return
+
+    await advance_after_voice(message, state, message.from_user.id)
+
+@dp.callback_query(F.data.startswith("pcheck_"))
+async def cb_practice_check(callback: CallbackQuery, state: FSMContext):
+    """تمرین روزانه: بررسی فوری همان سگمنت، بدون نمره."""
+    await callback.answer()
+    data = await state.get_data()
+    if data.get("test_type") != "practice":
+        return
+    try:
+        idx = int(callback.data.split("_")[1])
+    except (IndexError, ValueError):
+        return
+
+    segments = data.get("segments") or []
+    voices = data.get("user_voices") or []
+    if idx >= len(segments) or idx >= len(voices):
+        await callback.message.answer("⚠️ اطلاعات این سگمنت پیدا نشد.")
+        return
+
+    seg = segments[idx]
+    voice_id = (voices[idx] or {}).get("voice_file_id")
+    if not voice_id:
+        await callback.message.answer("⚠️ فایل صوتی این سگمنت پیدا نشد.")
+        return
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    status = await callback.message.answer(f"⏳ در حال بررسی سگمنت {idx + 1} ...")
+
+    cont_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➡️ ادامه به سگمنت بعد", callback_data=f"pskip_{idx}")],
+    ])
+
+    try:
+        src_bytes = await download_bytes(seg[1])
+        usr_bytes = await download_bytes(voice_id)
+        # it = (idx, voice, seg_file, lang, mime, key, source) — همان قالب build_segment_parts
+        it = (idx + 1, voice_id, seg[1], seg[2],
+              seg[4] if len(seg) > 4 else None,
+              seg[5] if len(seg) > 5 else None,
+              seg[6] if len(seg) > 6 else None)
+        parts, direction = build_segment_parts(
+            data.get("test_title", "تمرین"), "practice", it, len(segments), 10, src_bytes, usr_bytes)
+        raw = await gemini_call(parts, system_prompt=get_prompt("practice"), json_mode=True)
+        result = normalize_segment_result(parse_json_text(raw), idx + 1, direction, 10)
+    except Exception as err:
+        logging.warning(f"practice segment check failed: {err}")
+        hint = explain_gemini_error(err)[0]
+        await safe_edit(status, f"❌ بررسی این سگمنت انجام نشد: {hint}\nچند لحظه بعد دوباره امتحان کن.")
+        await callback.message.answer("می‌خوای بری سگمنت بعد؟", reply_markup=cont_kb)
+        return
+
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+    await send_voice_with_errors(
+        callback.message.chat.id, voice_id, f"🎙 سگمنت {idx + 1}", result.get("errors"), for_user=True)
+    await callback.message.answer("آماده‌ای بریم سگمنت بعد؟", reply_markup=cont_kb)
+
+
+@dp.callback_query(F.data.startswith("pskip_"))
+async def cb_practice_skip(callback: CallbackQuery, state: FSMContext):
+    """تمرین روزانه: رد کردن بررسی و رفتن به سگمنت بعد."""
+    await callback.answer()
+    data = await state.get_data()
+    if data.get("test_type") != "practice":
+        return
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await advance_after_voice(callback.message, state, callback.from_user.id)
+ 
+async def advance_after_voice(message: Message, state: FSMContext, user_id: int):
+    """رفتن به سگمنت بعد یا پایان آزمون (منطق قبلی هندلر ویس)."""
+    data = await state.get_data()
+    segments = data.get("segments")
+    curr_idx = data.get("current_index")
+    user_voices = data.get("user_voices", [])
+
     next_idx = curr_idx + 1
     if next_idx < len(segments):
-        await state.update_data(current_index=next_idx, user_voices=user_voices)
+        await state.update_data(
+    user_voices=user_voices,
+    user_label=user_label(message.from_user),
+)
         if data.get("test_type") in MOCK_STYLE:
             await show_ready_for_next(message, state, curr_idx + 1)   # ماک کامل: فقط یک پیام «آماده‌ای؟»
         else:
@@ -2743,9 +2848,10 @@ async def handle_user_voice_test(message: Message, state: FSMContext):
     # ---- آخرین سگمنت: پایان آزمون ----
     test_id = data.get("test_id")
     test_title = data.get("test_title")
-    test_type = data.get("test_type")
-    user_id = message.from_user.id
-    label = user_label(message.from_user)
+    test_type = data.get("test_type") 
+    if not user_id:
+        user_id = message.from_user.id
+    label = data.get("user_label") or (user_label(message.from_user) if message.from_user else str(user_id))
 
     # ذخیره‌ی آزمون کاربر در دیتابیس (تصحیح بعداً با دکمه‌ی ادمین انجام می‌شود)
     with db() as conn:
