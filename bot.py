@@ -2540,7 +2540,7 @@ async def begin_test(callback: CallbackQuery, state: FSMContext, test_id, confir
         if practice_done_today(uid) >= limit:
             await callback.message.answer(
                 f"✅ سهمیه‌ی تمرین امروز شما ({limit} دیالوگ) تمام شد.\n\n"
-                "فردا دوباره بیایید و ادامه دهید؛ تا آن موقع می‌توانید «ماک تعیین سطح» بدهید 💪"
+                "میتونید فردا دوباره بیایید و ادامه دهید 💪"
             )
             await callback.answer()
             return
