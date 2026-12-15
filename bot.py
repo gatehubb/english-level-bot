@@ -44,7 +44,7 @@ import threading
 from contextlib import closing
 
 from flask import Flask
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
@@ -283,6 +283,8 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS practice_log (user_id INTEGER, ts REAL)")
         # سقف روزانه‌ی تمرین «مخصوص یک کاربر» (اگر برای کاربری ثبت نشده باشد، سقف عمومی پنل ادمین اعمال می‌شود)
         c.execute("CREATE TABLE IF NOT EXISTS practice_limits (user_id INTEGER PRIMARY KEY, daily_limit INTEGER)")
+        # کاربران مسدودشده توسط ادمین: هیچ پیام یا دکمه‌ای از آن‌ها پردازش نمی‌شود
+        c.execute("CREATE TABLE IF NOT EXISTS blocked_users (user_id INTEGER PRIMARY KEY, blocked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
 
         # نتیجه‌ی تصحیح هوش مصنوعی برای هر سگمنت (تا اگر وسط کار خطا شد، از همان‌جا ادامه بدهیم)
         c.execute("CREATE TABLE IF NOT EXISTS ai_segment_results (submission_id INTEGER, segment_index INTEGER, result_json TEXT, PRIMARY KEY (submission_id, segment_index))")
@@ -726,15 +728,15 @@ async def send_long(chat_id, text, reply_markup=None):
         await bot.send_message(chat_id, chunk, reply_markup=reply_markup if i == len(chunks) - 1 else None)
 
 
-async def send_audio_any(target: Message, file_id):
-    """فایل صوتی را به هر شکلی که ذخیره شده بفرستد: ویس، آهنگ یا فایل."""
+async def send_audio_any(target: Message, file_id, protect=True):
+    """فایل صوتی را به هر شکلی که ذخیره شده بفرستد: ویس، آهنگ یا فایل. protect=True: غیرقابل فوروارد و ذخیره."""
     try:
-        return await target.answer_voice(voice=file_id)
+        return await target.answer_voice(voice=file_id, protect_content=protect)
     except Exception:
         try:
-            return await target.answer_audio(audio=file_id)
+            return await target.answer_audio(audio=file_id, protect_content=protect)
         except Exception:
-            return await target.answer_document(document=file_id)
+            return await target.answer_document(document=file_id, protect_content=protect)
 
 
 # ---------- تایمر پاسخ‌دهی ----------
@@ -987,6 +989,43 @@ async def require_admin(callback: CallbackQuery):
         await callback.answer("دسترسی ندارید.", show_alert=True)
         return False
     return True
+
+
+# ---------- مسدود کردن کاربر ----------
+BLOCKED_TEXT = (
+    "⛔ دسترسی شما به این ربات توسط ادمین مسدود شده است.\n\n"
+    f"برای پیگیری با ادمین هماهنگ کنید: {ADMIN_CONTACT}"
+)
+_blocked_notice_at = {}   # user_id -> زمان آخرین اطلاع‌رسانی (برای جلوگیری از اسپم)
+
+
+def is_user_blocked(user_id):
+    with db() as conn:
+        return conn.execute("SELECT 1 FROM blocked_users WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+
+class BlockedUserMiddleware(BaseMiddleware):
+    """قبل از هر هندلر اجرا می‌شود: پیام و دکمه‌ی کاربر مسدودشده (غیر ادمین) را متوقف می‌کند."""
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user") or getattr(event, "from_user", None)
+        if user is not None and is_user_blocked(user.id) and not is_admin_user(user.id):
+            try:
+                if isinstance(event, CallbackQuery):
+                    await event.answer("⛔ دسترسی شما به ربات مسدود شده است.", show_alert=True)
+                elif isinstance(event, Message):
+                    now = time.time()
+                    if now - _blocked_notice_at.get(user.id, 0) > 3600:   # حداکثر یک پیام در ساعت
+                        _blocked_notice_at[user.id] = now
+                        await event.answer(BLOCKED_TEXT)
+            except Exception as err:
+                logging.warning(f"blocked-user notice failed: {err}")
+            return None
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(BlockedUserMiddleware())
+dp.callback_query.outer_middleware(BlockedUserMiddleware())
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1670,10 +1709,11 @@ async def send_voice_with_errors(chat_id, voice_id, header, errors, for_user=Fal
     else:
         body = ("❗ اشکالات ترجمه:\n" + "\n".join(blocks)) if blocks else "✅ در ترجمه‌ی این سگمنت اشکالی پیدا نشد."
     full = f"{header}\n{body}"
+    # ویسی که به خود کاربر می‌رود قابل فوروارد/ذخیره نیست؛ برای ادمین عادی ارسال می‌شود
     if len(full) <= 1024:
-        await bot.send_voice(chat_id, voice=voice_id, caption=full)
+        await bot.send_voice(chat_id, voice=voice_id, caption=full, protect_content=bool(for_user))
     else:
-        await bot.send_voice(chat_id, voice=voice_id, caption=header)
+        await bot.send_voice(chat_id, voice=voice_id, caption=header, protect_content=bool(for_user))
         await send_long(chat_id, body)
 
 
@@ -2704,12 +2744,12 @@ async def play_current_segment(message: Message, state: FSMContext):
     )
 
     try:
-        audio_msg = await message.answer_voice(voice=seg[1])
+        audio_msg = await message.answer_voice(voice=seg[1], protect_content=True)
     except Exception:
         try:
-            audio_msg = await message.answer_audio(audio=seg[1])
+            audio_msg = await message.answer_audio(audio=seg[1], protect_content=True)
         except Exception:
-            audio_msg = await message.answer_document(document=seg[1])
+            audio_msg = await message.answer_document(document=seg[1], protect_content=True)
 
     await state.update_data(last_info_msg_id=info_msg.message_id, last_audio_msg_id=audio_msg.message_id)
 
@@ -2970,7 +3010,7 @@ async def practice_segment_ai(callback: CallbackQuery, state: FSMContext):
 
     # مرحله‌ی ۳ (ادامه): ارسال برای کاربر: ویس کاربر ← متن اصلی ← ترجمه‌ی درست ← متن پاسخ کاربر ← اشکالات
     try:
-        await bot.send_voice(chat_id, voice=voices[pidx]["voice_file_id"], caption=f"🎙 پاسخ شما به سگمنت {idx}")
+        await bot.send_voice(chat_id, voice=voices[pidx]["voice_file_id"], caption=f"🎙 پاسخ شما به سگمنت {idx}", protect_content=True)
     except Exception as err:
         logging.warning(f"practice feedback voice failed: {err}")
     await send_long(chat_id, build_practice_segment_feedback(idx, result))
@@ -4408,7 +4448,8 @@ async def render_stats_screen(message: Message, page=0, edit=True):
             "SELECT u.user_id, u.username, "
             "(SELECT COUNT(*) FROM practice_log p WHERE p.user_id = u.user_id) AS total, "
             "(SELECT COUNT(*) FROM practice_log p WHERE p.user_id = u.user_id AND p.ts >= ?) AS today, "
-            "(SELECT COUNT(DISTINCT CAST((p.ts + ?) / 86400 AS INTEGER)) FROM practice_log p WHERE p.user_id = u.user_id) AS days "
+            "(SELECT COUNT(DISTINCT CAST((p.ts + ?) / 86400 AS INTEGER)) FROM practice_log p WHERE p.user_id = u.user_id) AS days, "
+            "EXISTS(SELECT 1 FROM blocked_users b WHERE b.user_id = u.user_id) AS blk "
             "FROM users u ORDER BY total DESC, u.user_id",
             (today0, datetime.datetime.now(LOCAL_TZ).utcoffset().total_seconds()),
         ).fetchall()
@@ -4422,13 +4463,14 @@ async def render_stats_screen(message: Message, page=0, edit=True):
         f"👥 کل کاربران: {len(users)}\n"
         f"📚 کل دیالوگ‌های تمرین‌شده: {all_practice}\n"
         f"🟢 کاربران فعال امروز: {active_today}\n"
+        f"🚫 کاربران مسدودشده: {sum(1 for r in users if r[5])}\n"
         f"🔢 سقف عمومی روزانه: {practice_limit()} دیالوگ\n\n"
         "روی هر کاربر بزنید تا روزهای تمرین و سقف روزانه‌اش را ببینید/تغییر دهید.\n"
         f"(صفحه‌ی {page + 1} از {pages}؛ مرتب‌شده بر اساس بیشترین تمرین)"
     )
     rows = []
-    for uid, uname, total, today, days in chunk:
-        mark = "⚙️ " if user_limit_override(uid) is not None else ""
+    for uid, uname, total, today, days, blk in chunk:
+        mark = ("🚫 " if blk else "") + ("⚙️ " if user_limit_override(uid) is not None else "")
         rows.append([InlineKeyboardButton(
             text=f"{mark}{_user_name(uid, uname)} · {total} تمرین · {days} روز · امروز {today}",
             callback_data=f"ustat_u_{uid}",
@@ -4464,7 +4506,9 @@ async def render_user_stats(message: Message, uid, edit=True, notice=None):
     today = _day_str(time.time())
     ov = user_limit_override(uid)
     lim = practice_limit(uid)
-    lines = [f"👤 {_user_name(uid, u[0])}  (🆔 {uid})", f"📅 عضویت: {str(u[1])[:10]}", ""]
+    blocked = is_user_blocked(uid)
+    lines = [f"👤 {_user_name(uid, u[0])}  (🆔 {uid})", f"📅 عضویت: {str(u[1])[:10]}",
+             "🚫 وضعیت: مسدود (کاربر نمی‌تواند از ربات استفاده کند)" if blocked else "🟢 وضعیت: فعال", ""]
     if notice:
         lines += [notice, ""]
     lines += [
@@ -4486,6 +4530,8 @@ async def render_user_stats(message: Message, uid, edit=True, notice=None):
              InlineKeyboardButton(text="➕ زیاد کردن سقف", callback_data=f"ulim_{uid}_inc")]]
     if ov is not None:
         rows.append([InlineKeyboardButton(text="↩️ برگشت به سقف عمومی", callback_data=f"ulim_{uid}_reset")])
+    rows.append([InlineKeyboardButton(text="✅ رفع مسدودی کاربر" if blocked else "🚫 مسدود کردن کاربر (بستن کامل دسترسی)",
+                                      callback_data=f"ublk_{uid}_{'off' if blocked else 'on'}")])
     await show_screen(message, "\n".join(lines), with_nav(chat_id, rows), edit)
 
 
@@ -4513,6 +4559,31 @@ async def admin_user_stats(callback: CallbackQuery):
     await callback.answer()
     await render_user_stats(callback.message, int(callback.data.split("_")[2]), edit=True)
     await refresh_reply_kb(callback.message.chat.id)
+
+
+@dp.callback_query(F.data.startswith("ublk_"))
+async def admin_user_block(callback: CallbackQuery):
+    """مسدود کردن کامل یک کاربر یا رفع مسدودی او. ادمین‌ها قابل مسدود شدن نیستند."""
+    if not await require_admin(callback):
+        return
+    _, uid, op = callback.data.split("_")
+    uid = int(uid)
+    if op == "on":
+        if is_admin_user(uid):
+            await callback.answer("ادمین‌ها را نمی‌شود مسدود کرد.", show_alert=True)
+            return
+        with db() as conn:
+            conn.execute("INSERT OR IGNORE INTO blocked_users (user_id) VALUES (?)", (uid,))
+            conn.commit()
+        notice = "🚫 این کاربر مسدود شد؛ دیگر هیچ پیام یا دکمه‌ای از او پردازش نمی‌شود."
+    else:
+        with db() as conn:
+            conn.execute("DELETE FROM blocked_users WHERE user_id = ?", (uid,))
+            conn.commit()
+        _blocked_notice_at.pop(uid, None)
+        notice = "✅ مسدودی این کاربر برداشته شد."
+    await callback.answer()
+    await render_user_stats(callback.message, uid, edit=True, notice=notice)
 
 
 @dp.callback_query(F.data.startswith("ulim_"))
@@ -4558,7 +4629,7 @@ async def process_broadcast_message(message: Message, state: FSMContext):
     await state.clear()
     status_msg = await message.answer("⏳ در حال ارسال...")
     with db() as conn:
-        users = conn.execute("SELECT user_id FROM users").fetchall()
+        users = conn.execute("SELECT user_id FROM users WHERE user_id NOT IN (SELECT user_id FROM blocked_users)").fetchall()
 
     success_count = 0
     for user in users:
