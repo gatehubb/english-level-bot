@@ -1088,7 +1088,30 @@ def rotate_gemini_key():
     return None
 
 
-async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json_mode=False):
+PRACTICE_THINKING = (os.environ.get("GEMINI_PRACTICE_THINKING", "low") or "low").strip().lower()  # low | default
+PRACTICE_TIMEOUT = int(os.environ.get("GEMINI_PRACTICE_TIMEOUT", "100"))   # ثانیه؛ برای تصحیح لحظه‌ای کاربر کوتاه‌تر از تصحیح ادمین
+THINKING_UNSUPPORTED = set()   # مدل‌هایی که تنظیم «میزان فکر کردن» را قبول نکردند (دیگر برایشان ارسال نمی‌شود)
+
+
+def practice_thinking_config(model):
+    """
+    تنظیم «میزان فکر کردن» مدل برای تصحیح لحظه‌ای تمرین روزانه (فقط همین مسیر؛ ماک و تعیین سطح دست‌نخورده‌اند).
+    GEMINI_PRACTICE_THINKING=default یعنی هیچ تنظیمی ارسال نشود. اگر SDK یا مدل این تنظیم را نپذیرد، خودکار نادیده گرفته می‌شود.
+    """
+    if PRACTICE_THINKING in ("default", "auto") or model in THINKING_UNSUPPORTED:
+        return None
+    m = re.search(r"gemini-(\d+)", model or "")
+    major = int(m.group(1)) if m else 0
+    try:
+        if major >= 3:
+            return types.ThinkingConfig(thinking_level="low")
+        return types.ThinkingConfig(thinking_budget=512)
+    except Exception as err:
+        logging.warning(f"thinking config not supported by this SDK: {err}")
+        return None
+
+
+async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json_mode=False, timeout=None, thinking=None):
     """یک درخواست به Gemini با timeout و تلاش مجدد برای خطاهای موقت (429/503). اگر سهمیه‌ی روزانه‌ی کلید تمام شد و کلید دیگری هست، خودکار عوض می‌شود. json_mode: خروجی JSON."""
     model = model or get_model()
     cfg = {}
@@ -1096,6 +1119,8 @@ async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json
         cfg["system_instruction"] = system_prompt
     if json_mode:
         cfg["response_mime_type"] = "application/json"
+    if thinking is not None:
+        cfg["thinking_config"] = thinking
     config = types.GenerateContentConfig(**cfg) if cfg else None
     last_err = None
     attempt = 0
@@ -1104,11 +1129,19 @@ async def gemini_call(contents, system_prompt=None, model=None, attempts=3, json
         try:
             resp = await asyncio.wait_for(
                 gemini.aio.models.generate_content(model=model, contents=contents, config=config),
-                timeout=GEMINI_TIMEOUT,
+                timeout=timeout or GEMINI_TIMEOUT,
             )
             return (resp.text or "").strip()
         except Exception as err:
             last_err = err
+            if thinking is not None and "thinking" in str(err).lower() and not isinstance(err, asyncio.TimeoutError):
+                # مدل/SDK این تنظیم را نپذیرفت: بدون آن دوباره امتحان کن و دفعه‌های بعد هم ارسالش نکن
+                logging.warning(f"thinking config rejected by {model}; retrying without it: {str(err)[:200]}")
+                THINKING_UNSUPPORTED.add(model)
+                thinking = None
+                cfg.pop("thinking_config", None)
+                config = types.GenerateContentConfig(**cfg) if cfg else None
+                continue
             if is_daily_quota_error(err) and auto_switch_enabled() and switches < 8:
                 moved = rotate_gemini_key()
                 if moved:
@@ -2214,18 +2247,18 @@ def menu_intro_text(user_id=None):
     lim = practice_limit(user_id)
     practice_line = (f"هر روز تا {lim} دیالوگ می‌توانید تمرین کنید؛ " if lim > 0 else "")
     return (
-        "🌟 به ربات Free Naati خوش آمدید!\n"
+        "🌟 به مجموعه‌ی Free Naati خوش آمدید!\n"
         f"📢 کانال ما: {CHANNEL_USERNAME}\n\n"
-        "در این مجموعه، سه نوع آزمون و تمرین در اختیار شما قرار دارد. پیش از شروع، با کاربرد هرکدام آشنا شوید:\n\n"
+        "اینجا سه نوع آزمون دارید. قبل از شروع بدانید هرکدام چیست:\n\n"
         "🎯 ماک تعیین سطح\n"
-        "برای شروع مسیر و آمادگی طراحی شده است. با شرکت در این آزمون می‌توانید سطح فعلی خود را ارزیابی کنید، نقاط ضعف‌تان را بشناسید و متوجه شوید برای ادامه مسیر باید روی چه مهارت‌هایی تمرکز کنید.\n "
-        "پیش نیاز: این آزمون پیش‌نیازی ندارد و اگر نمی‌دانید از کجا شروع کنید، گزینه مناسبی است.\n\n"
+        "مناسب شروع کار. با آن می‌فهمید ضعف‌ها و مشکلات شما دقیقاً کجاست (اعداد، تاریخ‌ها، اسم‌ها، جزئیات و ...) و باید روی چه چیزی کار کنید. "
+        "پیش‌نیاز خاصی ندارد؛ اگر مطمئن نیستید از کجا شروع کنید، از همین شروع کنید.\n\n"
         "📚 تمرین روزانه\n"
-        "این بخش شامل دیالوگ‌های تمرینی می‌باشد که عمدتاً سطح دشواری آن‌ها از ماک و آزمون اصلی بالاتر در نظر گرفته شده تا آمادگی بیشتری برای آزمون واقعی کسب کنید.\n "
-        "پیش نیاز : این تمرینات نیاز به انجام آمادگی و آشنایی به ساختار امتحانات دارد, پس در صورت نداشتن آشنایی حتما در ابتدا ماک تعیین سطح را شرکت فرمایید.\n\n"
+        "دیالوگ‌های تمرینی ۷ تا ۸ سگمنتی که عمداً از ماک و آزمون اصلی سخت‌تر هستند، تا در آزمون واقعی عملکرد بهتری داشته باشید. "
+        f"{practice_line}بعد از ارسال پاسخ هر سگمنت می‌توانید با دکمه‌ی «تصحیح با هوش مصنوعی» همان لحظه اشکالات ترجمه‌ی آن سگمنت را (بدون نمره) بگیرید.\n\n"
         "📝 ماک کامل\n"
-        "شبیه‌ساز آزمون اصلی سازمان NAATI CCL است که پس از اتمام، کارنامه‌ای کامل از عملکرد شما ارائه می‌دهد که پیشنهاد می‌شود زمانی در این آزمون شرکت کنید که به آمادگی کافی رسیده‌اید و برای آزمون اصلی آماده باشید.\n "
-        "پیش‌نیاز شرکت: دریافت مجوز از ادمین ربات (@sd_mohebbi). شروع ماک کامل بدون تأیید ادمین امکان‌پذیر نیست. پس از دریافت مجوز، می‌توانید آزمون را آغاز کنید.\n\n"
+        "شبیه‌ساز آزمون اصلی با کارنامه‌ی کامل. فقط زمانی بدهید که برای آزمون اصلی آماده‌اید یا به آن نزدیکید و آن را رزرو کرده‌اید. "
+        f"پیش‌نیاز: اجازه‌ی ادمین ({ADMIN_CONTACT}). بدون اجازه نمی‌توانید شروع کنید؛ بعد از اجازه می‌توانید ماک‌های کامل را بدهید.\n\n"
         "👇 یکی از آزمون‌ها را انتخاب کنید:"
     )
 
@@ -2540,7 +2573,7 @@ async def begin_test(callback: CallbackQuery, state: FSMContext, test_id, confir
         if practice_done_today(uid) >= limit:
             await callback.message.answer(
                 f"✅ سهمیه‌ی تمرین امروز شما ({limit} دیالوگ) تمام شد.\n\n"
-                "میتونید فردا دوباره بیایید و ادامه دهید 💪"
+                "فردا دوباره بیایید و ادامه دهید؛ تا آن موقع می‌توانید «ماک تعیین سطح» بدهید 💪"
             )
             await callback.answer()
             return
@@ -2738,19 +2771,26 @@ async def show_practice_choice(message: Message, state: FSMContext, done_n, is_l
     )
 
 
-async def grade_practice_segment(test_title, n, idx, seg, voice_id):
+async def grade_practice_segment(test_title, n, idx, seg, voice_id, on_step=None):
     """
     تصحیح یک سگمنت تمرین روزانه با همان پرامپت و همان نرمال‌سازی تصحیح آخر آزمون.
     seg = (id, file_id, lang, tip, mime, answer_key, source_text)؛ idx از 1 شروع می‌شود.
+    on_step(i) قبل از هر مرحله صدا زده می‌شود: 0 = ارسال به هوش مصنوعی، 1 = بررسی توسط هوش مصنوعی، 2 = استخراج ایرادات.
     اگر متن اصلی یا ترجمه‌ی درست برای سگمنت ثبت نشده باشد، از خود هوش مصنوعی هم خواسته می‌شود.
     """
+    async def step(i):
+        if on_step:
+            await on_step(i)
+
     seg_max = round(45 / max(n, 1), 2)   # تمرین روزانه نمره‌ای ندارد؛ همان تقسیم مساوی قبلی
     seg_file_id, seg_lang, seg_mime = seg[1], seg[2], seg[4]
     seg_key = seg[5] if len(seg) > 5 else None
     seg_source = seg[6] if len(seg) > 6 else None
     it = (idx, voice_id, seg_file_id, seg_lang, seg_mime, seg_key, seg_source)
-    src_bytes = await download_bytes(seg_file_id)
-    usr_bytes = await download_bytes(voice_id)
+
+    await step(0)
+    t0 = time.monotonic()
+    src_bytes, usr_bytes = await asyncio.gather(download_bytes(seg_file_id), download_bytes(voice_id))   # هر دو فایل هم‌زمان
     parts, direction = build_segment_parts(test_title, "practice", it, n, seg_max, src_bytes, usr_bytes)
     if not (seg_key and seg_source):
         parts.append(types.Part.from_text(text=(
@@ -2758,12 +2798,38 @@ async def grade_practice_segment(test_title, n, idx, seg, voice_id):
             "'source_text' (the exact words of the ORIGINAL audio, written in its own language) and "
             "'model_answer' (a correct, natural interpretation of it into the target language). Keep everything else as specified."
         )))
-    raw_text = await gemini_call(parts, system_prompt=get_prompt("practice"), json_mode=True)
+    t_dl = time.monotonic() - t0
+
+    await step(1)
+    model = get_model()
+    t1 = time.monotonic()
+    raw_text = await gemini_call(parts, system_prompt=get_prompt("practice"), json_mode=True, model=model,
+                                 timeout=PRACTICE_TIMEOUT, thinking=practice_thinking_config(model))
+    t_ai = time.monotonic() - t1
+    logging.info(f"practice grading segment {idx}/{n}: model={model} download={t_dl:.1f}s gemini={t_ai:.1f}s "
+                 f"audio_kb={(len(src_bytes) + len(usr_bytes)) // 1024} thinking={PRACTICE_THINKING}")
+
+    await step(2)
     raw = parse_json_text(raw_text)
     result = normalize_segment_result(raw, idx, direction, seg_max)
     result["source_text"] = (seg_source or str(raw.get("source_text") or "")).strip()
     result["model_answer"] = (seg_key or str(raw.get("model_answer") or "")).strip()
     return result
+
+
+PRACTICE_STEP_LABELS = ("ارسال جواب به هوش مصنوعی", "بررسی جواب کاربر توسط هوش مصنوعی", "یافتن ایرادات و ارسال به کاربر")
+
+
+def practice_progress_text(idx, n, steps, elapsed=None):
+    done = sum(1 for st in steps if st == OK)
+    frac = done / 3
+    lines = [f"🤖 تصحیح سگمنت {idx} از {n}", "", f"{progress_bar(frac)} {int(frac * 100)}%", ""]
+    for st, name in zip(steps, PRACTICE_STEP_LABELS):
+        extra = f"  ({elapsed} ثانیه)" if (st == RUN and elapsed is not None) else ""
+        lines.append(f"{st} {name}{extra}")
+    if FAIL not in steps and done < 3:
+        lines += ["", "لطفاً صبر کنید؛ ممکن است کمی طول بکشد."]
+    return "\n".join(lines)
 
 
 def build_practice_segment_feedback(idx, result):
@@ -2850,51 +2916,67 @@ async def practice_segment_ai(callback: CallbackQuery, state: FSMContext):
     await state.update_data(prac_grading=True)
     await callback.answer()
     chat_id = callback.message.chat.id
+    status = callback.message          # همین پیام، نوار پیشرفت می‌شود
     n = len(segments)
     idx = pidx + 1
+    steps = [WAIT, WAIT, WAIT]
+    cur = {"i": 0, "t": time.monotonic()}
+
+    async def render(show_elapsed=True):
+        el = int(time.monotonic() - cur["t"]) if show_elapsed else None
+        await safe_edit(status, practice_progress_text(idx, n, steps, el))
+
+    async def on_step(i):
+        steps[:] = [OK if k < i else (RUN if k == i else WAIT) for k in range(3)]
+        cur["i"], cur["t"] = i, time.monotonic()
+        await render(show_elapsed=False)
+
+    async def ticker():
+        # هر چند ثانیه، زمان سپرده‌شده در مرحله‌ی جاری را به‌روز می‌کند تا کاربر بداند ربات هنگ نکرده
+        while True:
+            await asyncio.sleep(8)
+            await render()
+
+    tick = asyncio.create_task(ticker())
     try:
-        await callback.message.edit_text(f"⏳ سگمنت {idx} در حال تصحیح با هوش مصنوعی است...\nممکن است تا چند دقیقه طول بکشد.")
-    except Exception:
-        pass
-    try:
-        result = await grade_practice_segment(data.get("test_title"), n, idx, segments[pidx], voices[pidx]["voice_file_id"])
+        result = await grade_practice_segment(data.get("test_title"), n, idx, segments[pidx],
+                                              voices[pidx]["voice_file_id"], on_step=on_step)
     except Exception as err:
-        logging.error(f"practice segment grading failed (segment {idx}): {err}")
+        tick.cancel()
+        logging.error(f"practice segment grading failed (segment {idx}, step {cur['i'] + 1}): {err}")
         await state.update_data(prac_grading=False)
+        steps[cur["i"]] = FAIL
         hint = explain_gemini_error(err)[0]
-        t = asyncio.create_task(notify_admins(f"⚠️ تصحیح لحظه‌ای تمرین روزانه برای {user_label(callback.from_user)} در سگمنت {idx} خطا داد:\n🔎 {hint}"))
+        t = asyncio.create_task(notify_admins(f"⚠️ تصحیح لحظه‌ای تمرین روزانه برای {user_label(callback.from_user)} در سگمنت {idx} (مرحله‌ی {cur['i'] + 1}) خطا داد:\n🔎 {hint}"))
         background_tasks.add(t)
         t.add_done_callback(background_tasks.discard)
         is_last = (data.get("current_index") or 0) >= n
-        try:
-            await callback.message.edit_text(
-                f"⛔ تصحیح سگمنت {idx} انجام نشد.\n\n"
-                "سرور هوش مصنوعی فعلاً در دسترس نیست یا ظرفیتش پر شده است. چند لحظه بعد دوباره امتحان کنید یا بدون تصحیح ادامه دهید.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="🔄 تلاش دوباره", callback_data="pseg_ai")],
-                    [InlineKeyboardButton(text="🏁 پایان تمرین (بدون تصحیح)" if is_last else "⏭ رفتن به سگمنت بعدی (بدون تصحیح)", callback_data="pseg_skip")],
-                ]),
-            )
-        except Exception:
-            pass
+        await safe_edit(
+            status,
+            practice_progress_text(idx, n, steps) + "\n\n⛔ تصحیح انجام نشد. سرور هوش مصنوعی فعلاً در دسترس نیست یا ظرفیتش پر شده است. "
+            "چند لحظه بعد دوباره امتحان کنید یا بدون تصحیح ادامه دهید.",
+            InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 تلاش دوباره", callback_data="pseg_ai")],
+                [InlineKeyboardButton(text="🏁 پایان تمرین (بدون تصحیح)" if is_last else "⏭ رفتن به سگمنت بعدی (بدون تصحیح)", callback_data="pseg_skip")],
+            ]),
+        )
         return
+    tick.cancel()
 
     fresh = await state.get_data()
     prac_results = dict(fresh.get("prac_results") or {})
     prac_results[idx] = result
     await state.update_data(prac_results=prac_results, prac_grading=False)
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
 
-    # ویس کاربر ← متن اصلی ← ترجمه‌ی درست ← متن پاسخ کاربر ← اشکالات
+    # مرحله‌ی ۳ (ادامه): ارسال برای کاربر: ویس کاربر ← متن اصلی ← ترجمه‌ی درست ← متن پاسخ کاربر ← اشکالات
     try:
         await bot.send_voice(chat_id, voice=voices[pidx]["voice_file_id"], caption=f"🎙 پاسخ شما به سگمنت {idx}")
     except Exception as err:
         logging.warning(f"practice feedback voice failed: {err}")
     await send_long(chat_id, build_practice_segment_feedback(idx, result))
-    await practice_after_segment(callback.message, state, callback.from_user)
+    steps[:] = [OK, OK, OK]
+    await safe_edit(status, practice_progress_text(idx, n, steps) + "\n\n🎉 تصحیح تمام شد؛ بازخورد در پیام‌های پایین است 👇")
+    await practice_after_segment(status, state, callback.from_user)
 
 
 @dp.message(UserTestStates.waiting_for_practice_choice)
